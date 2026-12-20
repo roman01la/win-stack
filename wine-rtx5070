@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+STACK="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WINE_ROOT="${WINE_ROOT:-$STACK/Wine Staging.app/Contents/Resources/wine}"
+
+export WINEPREFIX="${WINEPREFIX:-$STACK/prefix-rtx5070}"
+export WINEARCH=win64
+export VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-/opt/homebrew/share/vulkan/icd.d/nouveau_nvk_icd.json}"
+export VK_DRIVER_FILES="${VK_DRIVER_FILES:-$VK_ICD_FILENAMES}"
+export DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-info}"
+export DXVK_CONFIG="${DXVK_CONFIG:-dxgi.hideNvidiaGpu = False}"
+export VKD3D_DEBUG="${VKD3D_DEBUG:-warn}"
+export VKD3D_SHADER_DEBUG="${VKD3D_SHADER_DEBUG:-none}"
+export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-d3d8,d3d9,d3d10core,d3d11,d3d12,d3d12core,dxgi=n}"
+export PATH="$WINE_ROOT/bin:$PATH"
+
+exec "$WINE_ROOT/bin/wine" "$@"

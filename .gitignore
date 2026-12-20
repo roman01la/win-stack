@@ -1,0 +1,34 @@
+# macOS / editor files
+.DS_Store
+*.swp
+*~
+
+# Downloaded / third-party upstream trees & archives
+/Wine Staging.app/
+/prefix-rtx5070/
+/Vulkan-Loader/
+/dxvk-3.2.1/
+/vkd3d-proton-3.2/
+/dxvk-nvapi/
+/vkquake-win64/
+/sikarugir-rtx5070-dlls/
+*.tar.gz
+*.tar.xz
+*.tar.zst
+*.zip
+
+# Runtime caches & generated test artifacts
+/dxvk-cache/
+/vkd3d-cache/
+*.cache
+*.cache.write
+*.bmp
+*.log
+
+# Compiled binaries
+*.dll
+*.exe
+*.o
+*.so
+*.dylib
+/vk_x64_probe
