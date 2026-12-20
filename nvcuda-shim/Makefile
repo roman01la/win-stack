@@ -26,3 +26,11 @@ install: nvcuda.dll nvcuda.so
 
 clean:
 	rm -f nvcuda.dll nvcuda.so
+
+.PHONY: check
+check:
+	@set -eu; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test"; rmdir "$$tmp"' EXIT; \
+	$(UNIX_CC) -std=c11 -O1 -Wall -Wextra $(TEST_CFLAGS) \
+	  -I$(NVGPU_COMPUTE)/include test_cuda_cpu.c -L$(NVGPU_COMPUTE)/build \
+	  -lnvgpu_compute -Wl,-rpath,$(NVGPU_COMPUTE)/build -lpthread -o "$$tmp/test"; \
+	"$$tmp/test"

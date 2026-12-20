@@ -60,6 +60,22 @@ make probe
 # make probe VULKAN_INC=/path/to/include VULKAN_LIB=/path/to/lib
 ```
 
+## Verification
+
+Rebuild both shim components against the updated compute library. Clients and broker must agree on protocol v3. CUDA version 12080 describes a subset. Tests exercise contexts, pinned memory, copies, fills, events and precompiled sm_120 kernels. Pageable copies may block. PTX JIT, general relocations and arbitrary page registration are unavailable.
+
+```sh
+make -C nvcuda-shim check TEST_CFLAGS=-fsanitize=address,undefined
+python3 -B tests/test_launchers.py
+python3 tests/run_dx.py dx11
+python3 tests/run_dx.py dx12
+python3 tests/run_dx.py nvapi
+python3 tests/run_dx.py nvofapi
+./wine-rtx5070 tests/cuda_rtx5070_test.exe
+```
+
+The runner stages native DLLs next to a temporary copy of the test and logs their paths and hashes. It prefers `dxvk-3.2.1/x64`, `vkd3d-proton-3.2/x64` and `dxvk-nvapi/x64`. Use `DXVK_X64` or `VKD3D_X64` to select other builds. Both launchers inspect the Wine builtin marker at offset 64 of each renderer DLL in `DLL_ROOT`. Wine requires `b` for marked DXVK and VKD3D builds and `n` for native builds. A native-only override can cause `dxgi.dll` to fail with `c0000135` before device creation. The launcher prints the selected overrides. Mixed 32-bit and 64-bit builds use `n,b` for that DLL. Set `RTX5070_D3D_MODE=native` for native application-local DLLs or `builtin` to require Wine builtins. The staged test runner explicitly selects native mode. Inspect the logged Vulkan vendor, device and driver ID. Wine can give an NVIDIA device the host Mac display name. NVAPI checks alone do not establish title compatibility or DLSS.
+
 ## Usage
 
 ```bash
@@ -70,11 +86,11 @@ make probe
 ./sikarugir-rtx5070 --steam-app 2862860
 
 # Run any Windows executable inside the Sikarugir prefix
-./sikarugir-rtx5070 tests/dx12_rtx5070_test.exe
+python3 tests/run_dx.py dx12 --launcher sikarugir-rtx5070
 ./sikarugir-rtx5070 tests/cuda_rtx5070_test.exe
 
 # Run with standalone Wine Staging
-./wine-rtx5070 tests/dx11_rtx5070_test.exe
+python3 tests/run_dx.py dx11
 ```
 
 ### Environment Variables (`sikarugir-rtx5070`)
@@ -92,7 +108,7 @@ make probe
 | `DXVK_NVAPI_GPU_ARCH` | `GB200` | Reported NVIDIA GPU architecture |
 | `DXVK_NVAPI_DRIVER_VERSION` | `57283` | Reported driver version string |
 | `NVK_EXPERIMENTAL` | `dlss,dlss_backwards_compat` | Experimental NVK feature flags |
-| `NVGPU_NO_BAR1` | unset | Set to `1` to disable BAR1 WC mapping |
+| `NVGPU_REMOTE_BAR1` | unset | Opt in with `1` only when needed. An auxiliary client crash can reset the GPU. |
 
 ## License
 

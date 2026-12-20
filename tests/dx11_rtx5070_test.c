@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "dx_verify.h"
 
 typedef HRESULT (WINAPI *PFN_D3DCompile)(
     LPCVOID pSrcData, SIZE_T SrcDataSize, LPCSTR pSourceName,
@@ -40,40 +41,6 @@ static const char *g_hlsl =
 "    float wave = 0.85 + 0.15 * sin(i.uv.x * 18.0 + time * 4.0) * cos(i.uv.y * 18.0 - time * 3.0);\n"
 "    return float4(saturate(i.col * wave), 1.0);\n"
 "}\n";
-
-typedef struct { float x, y, z, r, g, b; } Vertex;
-
-static void save_bmp(const char *path, const uint8_t *rgba, int w, int h, int pitch) {
-    FILE *f = fopen(path, "wb");
-    if (!f) return;
-    int row_stride = (w * 3 + 3) & ~3;
-    int img_size = row_stride * h;
-    uint8_t hdr[54] = {0};
-    hdr[0] = 'B'; hdr[1] = 'M';
-    uint32_t fsize = 54 + img_size;
-    memcpy(hdr + 2, &fsize, 4);
-    uint32_t off = 54; memcpy(hdr + 10, &off, 4);
-    uint32_t biSize = 40; memcpy(hdr + 14, &biSize, 4);
-    memcpy(hdr + 18, &w, 4);
-    memcpy(hdr + 22, &h, 4);
-    uint16_t planes = 1, bpp = 24;
-    memcpy(hdr + 26, &planes, 2);
-    memcpy(hdr + 28, &bpp, 2);
-    memcpy(hdr + 34, &img_size, 4);
-    fwrite(hdr, 1, 54, f);
-    uint8_t *row = (uint8_t *)calloc(1, row_stride);
-    for (int y = h - 1; y >= 0; y--) {
-        const uint8_t *src = rgba + y * pitch;
-        for (int x = 0; x < w; x++) {
-            row[x * 3 + 0] = src[x * 4 + 2]; /* B */
-            row[x * 3 + 1] = src[x * 4 + 1]; /* G */
-            row[x * 3 + 2] = src[x * 4 + 0]; /* R */
-        }
-        fwrite(row, 1, row_stride, f);
-    }
-    free(row);
-    fclose(f);
-}
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcA(h, m, w, l);
@@ -124,16 +91,17 @@ int main(void) {
     IDXGIAdapter *adapter = NULL;
     DXGI_ADAPTER_DESC desc;
     memset(&desc, 0, sizeof(desc));
-    ID3D11Device_QueryInterface(dev, &IID_IDXGIDevice, (void **)&dxgiDev);
-    IDXGIDevice_GetAdapter(dxgiDev, &adapter);
-    IDXGIAdapter_GetDesc(adapter, &desc);
+    CHECK_HR(ID3D11Device_QueryInterface(dev, &IID_IDXGIDevice, (void **)&dxgiDev));
+    CHECK_HR(IDXGIDevice_GetAdapter(dxgiDev, &adapter));
+    CHECK_HR(IDXGIAdapter_GetDesc(adapter, &desc));
     printf("DX11 Feature Level : 0x%x\n", (unsigned)fl);
     printf("DXGI Adapter       : %ls\n", desc.Description);
     printf("Vendor / Device ID : 0x%04x : 0x%04x\n", desc.VendorId, desc.DeviceId);
     printf("Dedicated VRAM     : %.1f MB\n", (double)desc.DedicatedVideoMemory / (1024.0 * 1024.0));
 
+    if (!check_backend(desc.VendorId, desc.DeviceId, desc.AdapterLuid, 0)) return 1;
     HMODULE hComp = LoadLibraryA("d3dcompiler_47.dll");
-    PFN_D3DCompile pD3DCompile = hComp ? (PFN_D3DCompile)GetProcAddress(hComp, "D3DCompile") : NULL;
+    PFN_D3DCompile pD3DCompile = hComp ? (PFN_D3DCompile)(void *)GetProcAddress(hComp, "D3DCompile") : NULL;
     if (!pD3DCompile) { fprintf(stderr, "Failed to load d3dcompiler_47.dll\n"); return 1; }
 
     ID3DBlob *vsBlob = NULL, *psBlob = NULL, *errBlob = NULL;
@@ -150,15 +118,15 @@ int main(void) {
 
     ID3D11VertexShader *vs = NULL;
     ID3D11PixelShader *ps = NULL;
-    ID3D11Device_CreateVertexShader(dev, ID3D10Blob_GetBufferPointer(vsBlob), ID3D10Blob_GetBufferSize(vsBlob), NULL, &vs);
-    ID3D11Device_CreatePixelShader(dev, ID3D10Blob_GetBufferPointer(psBlob), ID3D10Blob_GetBufferSize(psBlob), NULL, &ps);
+    CHECK_HR(ID3D11Device_CreateVertexShader(dev, ID3D10Blob_GetBufferPointer(vsBlob), ID3D10Blob_GetBufferSize(vsBlob), NULL, &vs));
+    CHECK_HR(ID3D11Device_CreatePixelShader(dev, ID3D10Blob_GetBufferPointer(psBlob), ID3D10Blob_GetBufferSize(psBlob), NULL, &ps));
 
     D3D11_INPUT_ELEMENT_DESC ied[2] = {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
         { "COLOR",    0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
     };
     ID3D11InputLayout *layout = NULL;
-    ID3D11Device_CreateInputLayout(dev, ied, 2, ID3D10Blob_GetBufferPointer(vsBlob), ID3D10Blob_GetBufferSize(vsBlob), &layout);
+    CHECK_HR(ID3D11Device_CreateInputLayout(dev, ied, 2, ID3D10Blob_GetBufferPointer(vsBlob), ID3D10Blob_GetBufferSize(vsBlob), &layout));
 
     /* Star / geometric crystal mesh (6 triangles) */
     Vertex verts[18];
@@ -174,16 +142,16 @@ int main(void) {
     D3D11_BUFFER_DESC vbd = { sizeof(verts), D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
     D3D11_SUBRESOURCE_DATA vsd = { verts, 0, 0 };
     ID3D11Buffer *vbuf = NULL;
-    ID3D11Device_CreateBuffer(dev, &vbd, &vsd, &vbuf);
+    CHECK_HR(ID3D11Device_CreateBuffer(dev, &vbd, &vsd, &vbuf));
 
     D3D11_BUFFER_DESC cbd = { 16, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
     ID3D11Buffer *cbuf = NULL;
-    ID3D11Device_CreateBuffer(dev, &cbd, NULL, &cbuf);
+    CHECK_HR(ID3D11Device_CreateBuffer(dev, &cbd, NULL, &cbuf));
 
     ID3D11Texture2D *backbuf = NULL;
-    IDXGISwapChain_GetBuffer(sc, 0, &IID_ID3D11Texture2D, (void **)&backbuf);
+    CHECK_HR(IDXGISwapChain_GetBuffer(sc, 0, &IID_ID3D11Texture2D, (void **)&backbuf));
     ID3D11RenderTargetView *rtv = NULL;
-    ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)backbuf, NULL, &rtv);
+    CHECK_HR(ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)backbuf, NULL, &rtv));
 
     D3D11_TEXTURE2D_DESC std;
     ID3D11Texture2D_GetDesc(backbuf, &std);
@@ -191,7 +159,7 @@ int main(void) {
     std.BindFlags = 0;
     std.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     ID3D11Texture2D *staging = NULL;
-    ID3D11Device_CreateTexture2D(dev, &std, NULL, &staging);
+    CHECK_HR(ID3D11Device_CreateTexture2D(dev, &std, NULL, &staging));
 
     D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)W, (float)H, 0.0f, 1.0f };
     UINT stride = sizeof(Vertex), offset = 0;
@@ -202,8 +170,34 @@ int main(void) {
     QueryPerformanceCounter(&t0);
 
     for (int f = 0; f < NFRAMES; f++) {
+        MSG msg;
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT || !IsWindow(hwnd)) return 1;
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+        if (f == NFRAMES / 3 || f == 2 * NFRAMES / 3) {
+            UINT width = (f == NFRAMES / 3) ? W / 2 : W;
+            UINT height = (f == NFRAMES / 3) ? H / 2 : H;
+
+            ID3D11DeviceContext_OMSetRenderTargets(ctx, 0, NULL, NULL);
+            ID3D11RenderTargetView_Release(rtv);
+            ID3D11Texture2D_Release(backbuf);
+            ID3D11DeviceContext_Flush(ctx);
+            CHECK_HR(IDXGISwapChain_ResizeBuffers(sc, 2, width, height, DXGI_FORMAT_UNKNOWN, 0));
+            CHECK_HR(IDXGISwapChain_GetBuffer(sc, 0, &IID_ID3D11Texture2D, (void **)&backbuf));
+            CHECK_HR(ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)backbuf, NULL, &rtv));
+            D3D11_TEXTURE2D_DESC resized;
+            ID3D11Texture2D_GetDesc(backbuf, &resized);
+            if (resized.Width != width || resized.Height != height) return 1;
+
+            vp.Width = (float)width;
+            vp.Height = (float)height;
+            printf("Resized swapchain to %ux%u at frame %d\n", width, height, f);
+        }
         D3D11_MAPPED_SUBRESOURCE ms;
-        if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+        CHECK_HR(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms));
+        {
             float cb[4] = { (float)f * 0.02f, (float)W / (float)H, 0.0f, 0.0f };
             memcpy(ms.pData, cb, sizeof(cb));
             ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)cbuf, 0);
@@ -221,15 +215,16 @@ int main(void) {
         ID3D11DeviceContext_PSSetConstantBuffers(ctx, 0, 1, &cbuf);
         ID3D11DeviceContext_Draw(ctx, 18, 0);
 
-        if (f == 40) {
+        if (f == NFRAMES - 1) {
             ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)staging, (ID3D11Resource *)backbuf);
         }
-        IDXGISwapChain_Present(sc, 0, 0);
+        CHECK_HR(IDXGISwapChain_Present(sc, 0, 0));
     }
     ID3D11DeviceContext_Flush(ctx);
+    CHECK_HR(ID3D11Device_GetDeviceRemovedReason(dev));
     QueryPerformanceCounter(&t1);
     double secs = (double)(t1.QuadPart - t0.QuadPart) / (double)freq.QuadPart;
-    printf("Rendered %d frames (1280x720) in %.3f s -> %.1f FPS\n", NFRAMES, secs, (double)NFRAMES / secs);
+    printf("Submitted %d frames (1280x720 -> 640x360 -> 1280x720) in %.3f s -> %.1f FPS\n", NFRAMES, secs, (double)NFRAMES / secs);
 
     D3D11_MAPPED_SUBRESOURCE rmap;
     hr = ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &rmap);
@@ -239,9 +234,10 @@ int main(void) {
         const uint8_t *bg = px + 8 * rmap.RowPitch + 8 * 4;
         printf("Pixel verify: center RGBA=(%u,%u,%u,%u) bg RGBA=(%u,%u,%u,%u)\n",
                c[0], c[1], c[2], c[3], bg[0], bg[1], bg[2], bg[3]);
-        save_bmp("dx11_rtx5070.bmp", px, W, H, (int)rmap.RowPitch);
+        int saved = save_bmp("dx11_rtx5070.bmp", px, W, H, (int)rmap.RowPitch);
+        int pass = check_frame(px, rmap.RowPitch, W, H, verts, NFRAMES - 1);
         ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)staging, 0);
-        int pass = (c[0] > 150 && c[1] > 150 && bg[2] > 20 && bg[0] < 40);
+        if (!saved) { fprintf(stderr, "Saving readback failed\n"); return 1; }
         printf("DX11_DXVK_PASS=%s\n", pass ? "YES" : "NO");
         return pass ? 0 : 2;
     }

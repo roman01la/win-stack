@@ -36,8 +36,22 @@ enum nvgpu_cuda_unix_op {
     NVGPU_CUDA_OP_EVENT_SYNC        = 21,
     NVGPU_CUDA_OP_EVENT_ELAPSED     = 22,
     NVGPU_CUDA_OP_CTX_SYNC          = 23,
-    NVGPU_CUDA_OP_COUNT             = 24,
+    NVGPU_CUDA_OP_CONTEXT           = 24,
+    NVGPU_CUDA_OP_HOST              = 25,
+    NVGPU_CUDA_OP_STREAM_QUERY      = 26,
+    NVGPU_CUDA_OP_EVENT_QUERY       = 27,
+    NVGPU_CUDA_OP_COUNT             = 28,
 };
+
+/* During INIT the PE sets driver_version to the ABI magic and Unix echoes
+ * it via abi_ack. Older Unix builds cannot dispatch the CONTEXT operation. */
+#define NVGPU_CUDA_ABI 0x4e564303u
+enum cuda_context_action { CUDA_SELECT, CUDA_CREATE, CUDA_DESTROY };
+typedef struct nvgpu_cuda_context_args {
+    int32_t cu_result;
+    uint32_t action;
+    uint64_t id;
+} nvgpu_cuda_context_args;
 
 typedef struct nvgpu_cuda_init_args {
     int32_t  cu_result;
@@ -53,6 +67,8 @@ typedef struct nvgpu_cuda_init_args {
     uint32_t l2_cache_bytes;
     uint64_t total_vram;
     uint64_t free_vram;
+    uint32_t abi_ack;
+    uint8_t uuid[16];
 } nvgpu_cuda_init_args;
 
 typedef struct nvgpu_cuda_result_args {
@@ -81,9 +97,17 @@ typedef struct nvgpu_cuda_mem_info_args {
     uint64_t total_bytes;
 } nvgpu_cuda_mem_info_args;
 
+enum cuda_host_action { HOST_ALLOC, HOST_FREE, HOST_GET_PTR, HOST_GET_FLAGS };
+typedef struct nvgpu_cuda_host_args {
+    int32_t cu_result;
+    uint32_t action;
+    uint64_t size, host, device;
+    uint32_t flags, pad;
+} nvgpu_cuda_host_args;
+
 typedef struct nvgpu_cuda_memcpy_args {
     int32_t  cu_result;
-    uint32_t pad;
+    uint32_t async;
     uint64_t dst;       /* GPU VA (H2D/D2D) or host_ptr (D2H) */
     uint64_t src;       /* host_ptr (H2D) or GPU VA (D2H/D2D) */
     uint64_t size;
@@ -121,7 +145,8 @@ typedef struct nvgpu_cuda_get_func_args {
     uint32_t smem_size;
     uint32_t params_offset;
     uint32_t params_size;
-    uint32_t pad;
+    uint32_t slm_size;
+    uint32_t const_size;
 } nvgpu_cuda_get_func_args;
 
 typedef struct nvgpu_cuda_launch_args {
@@ -132,7 +157,7 @@ typedef struct nvgpu_cuda_launch_args {
     uint32_t block_x, block_y, block_z;
     uint64_t params_ptr;
     uint32_t params_size;
-    uint32_t pad;
+    uint32_t pointer_array;
     uint64_t stream_id;
 } nvgpu_cuda_launch_args;
 
@@ -144,7 +169,7 @@ typedef struct nvgpu_cuda_stream_event_args {
     uint64_t event2_id;
     uint64_t out_handle;
     float    elapsed_ms;
-    uint32_t pad2;
+    uint32_t flags;
 } nvgpu_cuda_stream_event_args;
 
 #endif /* NVCUDA_UNIX_H */

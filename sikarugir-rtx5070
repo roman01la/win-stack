@@ -11,108 +11,14 @@ WINESERVER_BIN="$WINE_DIR/bin/wineserver"
 WINE_PREFIX="${WINEPREFIX:-$SIKARUGIR_APP/Contents/SharedSupport/prefix}"
 SIKARUGIR_FW="$SIKARUGIR_APP/Contents/Frameworks"
 
-NVGPU_ROOT="${NVGPU_ROOT:-$WIN_STACK/../nvgpu-apple-kext}"
-MESA_ROOT="${MESA_ROOT:-$WIN_STACK/../mesa-nvk-macos}"
-
-BROKER_BIN="${BROKER_BIN:-$NVGPU_ROOT/compute/build/nvgpu-brokerd}"
-BROKER_SOCK="${BROKER_SOCK:-/tmp/nvgpu_rtx5070.sock}"
-BROKER_LOG="${BROKER_LOG:-/tmp/nvgpu_broker_sikarugir.log}"
-NVK_ICD="${NVK_ICD:-$MESA_ROOT/build-macos/src/nouveau/vulkan/nouveau_devenv_icd.aarch64.json}"
-DLL_ROOT="${DLL_ROOT:-$WIN_STACK/sikarugir-rtx5070-dlls}"
-
 STEAM_EXE="$WINE_PREFIX/drive_c/Program Files (x86)/Steam/steam.exe"
 
-BROKER_PID=""
-STARTED_BROKER=0
-CLEANED_UP=0
-
-cleanup() {
-    if [[ "$CLEANED_UP" -eq 1 ]]; then return; fi
-    CLEANED_UP=1
-    if [[ "$STARTED_BROKER" -eq 1 && -n "$BROKER_PID" ]]; then
-        # Wait for wineserver to flush cleanly before halting GPU broker
-        "$WINESERVER_BIN" -w 2>/dev/null || true
-        echo "[sikarugir-rtx5070] Shutting down nvgpu-brokerd (DART-safe SIGTERM)..."
-        kill -TERM "$BROKER_PID" 2>/dev/null || true
-        wait "$BROKER_PID" 2>/dev/null || true
-    fi
-}
-trap cleanup EXIT INT TERM
-
-# Start nvgpu-brokerd if not already listening
-if ! pgrep -f "nvgpu-brokerd" >/dev/null 2>&1; then
-    echo "[sikarugir-rtx5070] Starting nvgpu-brokerd (RTX 5070 GSP-RM)..."
-    rm -f "$BROKER_LOG"
-    "$BROKER_BIN" >"$BROKER_LOG" 2>&1 &
-    BROKER_PID=$!
-    STARTED_BROKER=1
-    READY=0
-    for _ in $(seq 1 40); do
-        if grep -q "READY on" "$BROKER_LOG" 2>/dev/null; then
-            READY=1
-            break
-        fi
-        if ! kill -0 "$BROKER_PID" 2>/dev/null; then
-            echo "[sikarugir-rtx5070] ERROR: nvgpu-brokerd exited early:"
-            cat "$BROKER_LOG"
-            exit 1
-        fi
-        sleep 1
-    done
-    if [[ "$READY" -ne 1 ]]; then
-        echo "[sikarugir-rtx5070] ERROR: Timed out waiting for nvgpu-brokerd:"
-        tail -n 30 "$BROKER_LOG"
-        exit 1
-    fi
-    echo "[sikarugir-rtx5070] RTX 5070 broker READY on $BROKER_SOCK"
-else
-    echo "[sikarugir-rtx5070] Reusing running nvgpu-brokerd on $BROKER_SOCK"
-fi
-
-# Configure Wine + Vulkan + DXVK + VKD3D-Proton for RTX 5070 (zero edits to Steam.app)
 export SikarugirAppWine11=1
 export WINEPREFIX="$WINE_PREFIX"
 export WINEARCH=win64
 export WINEESYNC=1
 export WINEMSYNC=1
 export WINEDEBUG="${WINEDEBUG:--all,err+vulkan,err+d3d}"
-export WINEDLLPATH_DXVK="$DLL_ROOT"
-export WINEDLLPATH_PREPEND="$DLL_ROOT"
-export WINEDLLPATH="$DLL_ROOT:$WINE_DIR/lib/wine"
-WIN_DLL_X64="Z:${DLL_ROOT//\//\\}\\x86_64-windows"
-export WINEPATH="${WINEPATH:+${WINEPATH};}${WIN_DLL_X64}"
-NV_OVERRIDES="nvapi,nvapi64,nvofapi64=n;nvcuda=b"
-if [[ -f "$DLL_ROOT/x86_64-windows/nvngx.dll" || -f "$DLL_ROOT/x86_64-windows/_nvngx.dll" ]]; then
-    NV_OVERRIDES="${NV_OVERRIDES};nvngx,_nvngx=n"
-fi
-export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+${WINEDLLOVERRIDES};}${NV_OVERRIDES}"
-
-export VK_ICD_FILENAMES="$NVK_ICD"
-export VK_DRIVER_FILES="$NVK_ICD"
-export VK_LOADER_DRIVERS_SELECT="*nouveau*"
-export DYLD_FALLBACK_LIBRARY_PATH="$SIKARUGIR_FW:$WINE_DIR/lib:$NVGPU_ROOT/compute/build:$NVGPU_ROOT/userspace:/usr/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}"
-
-export VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-$WIN_STACK/vkd3d-cache}"
-export DXVK_STATE_CACHE_PATH="${DXVK_STATE_CACHE_PATH:-$WIN_STACK/dxvk-cache}"
-mkdir -p "$VKD3D_SHADER_CACHE_PATH" "$DXVK_STATE_CACHE_PATH"
-export DXVK_ENABLE_NVAPI="${DXVK_ENABLE_NVAPI:-1}"
-export DXVK_NVAPI_ALLOW_OTHER_DRIVERS="${DXVK_NVAPI_ALLOW_OTHER_DRIVERS:-1}"
-export DXVK_NVAPI_GPU_ARCH="${DXVK_NVAPI_GPU_ARCH:-GB200}"
-export DXVK_NVAPI_DRIVER_VERSION="${DXVK_NVAPI_DRIVER_VERSION:-57283}"
-export NVK_EXPERIMENTAL="${NVK_EXPERIMENTAL:-dlss,dlss_backwards_compat}"
-# BAR1 WC enabled by default (override with NVGPU_NO_BAR1=1 if needed)
-if [[ "${NVGPU_NO_BAR1:-}" == "1" ]]; then
-    export NVGPU_NO_BAR1=1
-else
-    unset NVGPU_NO_BAR1
-fi
-export VKD3D_DEBUG="${VKD3D_DEBUG:-warn}"
-export DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-warn}"
-
-# Disable Apple D3DMetal explicitly
-unset MTL_HUD_ENABLED
-export ROSETTA_ADVERTISE_AVX=1
-
 MODE="${1:---steam}"
 if [[ "$MODE" == "--steam-app" ]]; then
     if [[ $# -lt 2 ]]; then
@@ -122,12 +28,12 @@ if [[ "$MODE" == "--steam-app" ]]; then
     APPID="$2"
     shift 2
     echo "[sikarugir-rtx5070] Launching Steam appid $APPID on RTX 5070..."
-    "$WINE_BIN" "$STEAM_EXE" -applaunch "$APPID" "$@"
+    set -- "$STEAM_EXE" -applaunch "$APPID" "$@"
 elif [[ "$MODE" == "--steam" ]]; then
     if [[ $# -gt 0 ]]; then shift; fi
     echo "[sikarugir-rtx5070] Launching Sikarugir Steam on RTX 5070..."
-    "$WINE_BIN" "$STEAM_EXE" "$@"
+    set -- "$STEAM_EXE" "$@"
 else
     echo "[sikarugir-rtx5070] Running $* in Sikarugir prefix on RTX 5070..."
-    "$WINE_BIN" "$@"
 fi
+source "$WIN_STACK/rtx5070-env.sh"

@@ -67,3 +67,11 @@ EXPORTS
     cuEventElapsedTime
     cuGetProcAddress
     cuGetProcAddress_v2
+    cuMemHostAlloc
+    cuMemAllocHost
+    cuMemAllocHost_v2
+    cuMemFreeHost
+    cuMemHostGetDevicePointer_v2
+    cuMemHostGetFlags
+    cuStreamQuery
+    cuEventQuery

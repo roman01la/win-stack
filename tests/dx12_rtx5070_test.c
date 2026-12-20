@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "dx_verify.h"
 
 typedef HRESULT (WINAPI *PFN_D3DCompile)(
     LPCVOID pSrcData, SIZE_T SrcDataSize, LPCSTR pSourceName,
@@ -38,35 +39,6 @@ static const char *g_hlsl =
 "float4 PSMain(PSIn i) : SV_TARGET {\n"
 "    return float4(i.col, 1.0);\n"
 "}\n";
-
-static void save_bmp(const char *path, const uint8_t *rgba, int w, int h, int pitch) {
-    FILE *f = fopen(path, "wb");
-    if (!f) return;
-    int row_stride = (w * 3 + 3) & ~3;
-    int img_size = row_stride * h;
-    uint8_t hdr[54] = {0};
-    hdr[0] = 'B'; hdr[1] = 'M';
-    uint32_t fsize = 54 + img_size; memcpy(hdr + 2, &fsize, 4);
-    uint32_t off = 54; memcpy(hdr + 10, &off, 4);
-    uint32_t biSize = 40; memcpy(hdr + 14, &biSize, 4);
-    memcpy(hdr + 18, &w, 4); memcpy(hdr + 22, &h, 4);
-    uint16_t planes = 1, bpp = 24;
-    memcpy(hdr + 26, &planes, 2); memcpy(hdr + 28, &bpp, 2);
-    memcpy(hdr + 34, &img_size, 4);
-    fwrite(hdr, 1, 54, f);
-    uint8_t *row = (uint8_t *)calloc(1, row_stride);
-    for (int y = h - 1; y >= 0; y--) {
-        const uint8_t *src = rgba + y * pitch;
-        for (int x = 0; x < w; x++) {
-            row[x * 3 + 0] = src[x * 4 + 2];
-            row[x * 3 + 1] = src[x * 4 + 1];
-            row[x * 3 + 2] = src[x * 4 + 0];
-        }
-        fwrite(row, 1, row_stride, f);
-    }
-    free(row);
-    fclose(f);
-}
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcA(h, m, w, l);
@@ -98,7 +70,7 @@ int main(void) {
 
     DXGI_ADAPTER_DESC1 desc;
     memset(&desc, 0, sizeof(desc));
-    IDXGIAdapter1_GetDesc1(adapter, &desc);
+    CHECK_HR(IDXGIAdapter1_GetDesc1(adapter, &desc));
     printf("DXGI Adapter       : %ls\n", desc.Description);
     printf("Vendor / Device ID : 0x%04x : 0x%04x\n", desc.VendorId, desc.DeviceId);
     printf("Dedicated VRAM     : %.1f MB\n", (double)desc.DedicatedVideoMemory / (1024.0 * 1024.0));
@@ -107,6 +79,7 @@ int main(void) {
     hr = D3D12CreateDevice((IUnknown *)adapter, D3D_FEATURE_LEVEL_12_0, &IID_ID3D12Device, (void **)&dev);
     if (FAILED(hr)) { fprintf(stderr, "D3D12CreateDevice failed: 0x%08lx\n", (unsigned long)hr); return 1; }
 
+    if (!check_backend(desc.VendorId, desc.DeviceId, desc.AdapterLuid, 1)) return 1;
     D3D12_FEATURE_DATA_D3D12_OPTIONS5 opts5;
     memset(&opts5, 0, sizeof(opts5));
     if (SUCCEEDED(ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_D3D12_OPTIONS5, &opts5, sizeof(opts5)))) {
@@ -131,24 +104,24 @@ int main(void) {
     hr = IDXGIFactory4_CreateSwapChainForHwnd(factory, (IUnknown *)queue, hwnd, &scd, NULL, NULL, &sc1);
     if (FAILED(hr)) { fprintf(stderr, "CreateSwapChainForHwnd failed: 0x%08lx\n", (unsigned long)hr); return 1; }
     IDXGISwapChain3 *sc = NULL;
-    IDXGISwapChain1_QueryInterface(sc1, &IID_IDXGISwapChain3, (void **)&sc);
+    CHECK_HR(IDXGISwapChain1_QueryInterface(sc1, &IID_IDXGISwapChain3, (void **)&sc));
 
     D3D12_DESCRIPTOR_HEAP_DESC hd = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
     ID3D12DescriptorHeap *rtvHeap = NULL;
-    ID3D12Device_CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&rtvHeap);
+    CHECK_HR(ID3D12Device_CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&rtvHeap));
     UINT rtvStep = ID3D12Device_GetDescriptorHandleIncrementSize(dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     D3D12_CPU_DESCRIPTOR_HANDLE rtvStart =
         ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(rtvHeap);
 
     ID3D12Resource *rts[2] = {0};
     for (UINT i = 0; i < 2; i++) {
-        IDXGISwapChain3_GetBuffer(sc, i, &IID_ID3D12Resource, (void **)&rts[i]);
+        CHECK_HR(IDXGISwapChain3_GetBuffer(sc, i, &IID_ID3D12Resource, (void **)&rts[i]));
         D3D12_CPU_DESCRIPTOR_HANDLE h = { rtvStart.ptr + i * rtvStep };
         ID3D12Device_CreateRenderTargetView(dev, rts[i], NULL, h);
     }
 
     HMODULE hComp = LoadLibraryA("d3dcompiler_47.dll");
-    PFN_D3DCompile pD3DCompile = hComp ? (PFN_D3DCompile)GetProcAddress(hComp, "D3DCompile") : NULL;
+    PFN_D3DCompile pD3DCompile = hComp ? (PFN_D3DCompile)(void *)GetProcAddress(hComp, "D3DCompile") : NULL;
     if (!pD3DCompile) { fprintf(stderr, "d3dcompiler_47.dll not found\n"); return 1; }
 
     ID3DBlob *vsBlob = NULL, *psBlob = NULL, *errBlob = NULL;
@@ -188,10 +161,10 @@ int main(void) {
     if (FAILED(hr)) { fprintf(stderr, "CreateGraphicsPipelineState failed: 0x%08lx\n", (unsigned long)hr); return 1; }
 
     ID3D12CommandAllocator *alloc = NULL;
-    ID3D12Device_CreateCommandAllocator(dev, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator, (void **)&alloc);
+    CHECK_HR(ID3D12Device_CreateCommandAllocator(dev, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator, (void **)&alloc));
     ID3D12GraphicsCommandList *cmd = NULL;
-    ID3D12Device_CreateCommandList(dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, pso, &IID_ID3D12GraphicsCommandList, (void **)&cmd);
-    ID3D12GraphicsCommandList_Close(cmd);
+    CHECK_HR(ID3D12Device_CreateCommandList(dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, pso, &IID_ID3D12GraphicsCommandList, (void **)&cmd));
+    CHECK_HR(ID3D12GraphicsCommandList_Close(cmd));
 
     /* Readback buffer (row pitch aligned to 256 bytes) */
     UINT rowPitch = (W * 4 + 255) & ~255;
@@ -204,11 +177,12 @@ int main(void) {
     rbrd.SampleDesc.Count = 1;
     rbrd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     ID3D12Resource *rbuf = NULL;
-    ID3D12Device_CreateCommittedResource(dev, &rbhp, D3D12_HEAP_FLAG_NONE, &rbrd, D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)&rbuf);
+    CHECK_HR(ID3D12Device_CreateCommittedResource(dev, &rbhp, D3D12_HEAP_FLAG_NONE, &rbrd, D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)&rbuf));
 
     ID3D12Fence *fence = NULL;
-    ID3D12Device_CreateFence(dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence);
+    CHECK_HR(ID3D12Device_CreateFence(dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence));
     HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!ev) { fprintf(stderr, "CreateEvent failed\n"); return 1; }
     UINT64 fenceVal = 0;
 
     D3D12_VIEWPORT vp = { 0.0f, 0.0f, (float)W, (float)H, 0.0f, 1.0f };
@@ -220,9 +194,36 @@ int main(void) {
     QueryPerformanceCounter(&t0);
 
     for (int f = 0; f < NFRAMES; f++) {
+        MSG msg;
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT || !IsWindow(hwnd)) return 1;
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+        if (f == NFRAMES / 3 || f == 2 * NFRAMES / 3) {
+            UINT width = (f == NFRAMES / 3) ? W / 2 : W;
+            UINT height = (f == NFRAMES / 3) ? H / 2 : H;
+
+            /* The previous iteration waited for its queue fence. */
+            for (UINT i = 0; i < 2; i++) ID3D12Resource_Release(rts[i]);
+            CHECK_HR(IDXGISwapChain3_ResizeBuffers(sc, 2, width, height, DXGI_FORMAT_UNKNOWN, 0));
+            for (UINT i = 0; i < 2; i++) {
+                CHECK_HR(IDXGISwapChain3_GetBuffer(sc, i, &IID_ID3D12Resource, (void **)&rts[i]));
+                D3D12_RESOURCE_DESC resized = ID3D12Resource_GetDesc(rts[i]);
+                if (resized.Width != width || resized.Height != height) return 1;
+                D3D12_CPU_DESCRIPTOR_HANDLE h = { rtvStart.ptr + i * rtvStep };
+                ID3D12Device_CreateRenderTargetView(dev, rts[i], NULL, h);
+            }
+            scRect.right = (LONG)width;
+            scRect.bottom = (LONG)height;
+
+            vp.Width = (float)width;
+            vp.Height = (float)height;
+            printf("Resized swapchain to %ux%u at frame %d\n", width, height, f);
+        }
         UINT idx = IDXGISwapChain3_GetCurrentBackBufferIndex(sc);
-        ID3D12CommandAllocator_Reset(alloc);
-        ID3D12GraphicsCommandList_Reset(cmd, alloc, pso);
+        CHECK_HR(ID3D12CommandAllocator_Reset(alloc));
+        CHECK_HR(ID3D12GraphicsCommandList_Reset(cmd, alloc, pso));
 
         D3D12_RESOURCE_BARRIER b = {0};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -242,7 +243,7 @@ int main(void) {
         ID3D12GraphicsCommandList_IASetPrimitiveTopology(cmd, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ID3D12GraphicsCommandList_DrawInstanced(cmd, 6, 1, 0, 0);
 
-        if (f == 40) {
+        if (f == NFRAMES - 1) {
             b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
             b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
             ID3D12GraphicsCommandList_ResourceBarrier(cmd, 1, &b);
@@ -267,22 +268,26 @@ int main(void) {
             ID3D12GraphicsCommandList_ResourceBarrier(cmd, 1, &b);
         }
 
-        ID3D12GraphicsCommandList_Close(cmd);
+        CHECK_HR(ID3D12GraphicsCommandList_Close(cmd));
         ID3D12CommandList *lists[1] = { (ID3D12CommandList *)cmd };
         ID3D12CommandQueue_ExecuteCommandLists(queue, 1, lists);
-        IDXGISwapChain3_Present(sc, 0, 0);
+        CHECK_HR(IDXGISwapChain3_Present(sc, 0, 0));
 
         fenceVal++;
-        ID3D12CommandQueue_Signal(queue, fence, fenceVal);
-        if (ID3D12Fence_GetCompletedValue(fence) < fenceVal) {
-            ID3D12Fence_SetEventOnCompletion(fence, fenceVal, ev);
-            WaitForSingleObject(ev, 5000);
+        CHECK_HR(ID3D12CommandQueue_Signal(queue, fence, fenceVal));
+        UINT64 value = ID3D12Fence_GetCompletedValue(fence);
+        if (value == UINT64_MAX) { fprintf(stderr, "Device removed during fence wait\n"); return 1; }
+        if (value < fenceVal) {
+            CHECK_HR(ID3D12Fence_SetEventOnCompletion(fence, fenceVal, ev));
+            if (WaitForSingleObject(ev, 5000) != WAIT_OBJECT_0) { fprintf(stderr,"Fence wait failed or timed out\n"); return 1; }
         }
     }
 
+    CloseHandle(ev);
+    CHECK_HR(ID3D12Device_GetDeviceRemovedReason(dev));
     QueryPerformanceCounter(&t1);
     double secs = (double)(t1.QuadPart - t0.QuadPart) / (double)freq.QuadPart;
-    printf("Rendered %d frames (1280x720) in %.3f s -> %.1f FPS\n", NFRAMES, secs, (double)NFRAMES / secs);
+    printf("Submitted %d frames (1280x720 -> 640x360 -> 1280x720) in %.3f s -> %.1f FPS\n", NFRAMES, secs, (double)NFRAMES / secs);
 
     void *mapped = NULL;
     D3D12_RANGE range = { 0, (SIZE_T)rowPitch * H };
@@ -293,9 +298,10 @@ int main(void) {
         const uint8_t *bg = px + 8 * rowPitch + 8 * 4;
         printf("Pixel verify: center RGBA=(%u,%u,%u,%u) bg RGBA=(%u,%u,%u,%u)\n",
                c[0], c[1], c[2], c[3], bg[0], bg[1], bg[2], bg[3]);
-        save_bmp("dx12_rtx5070.bmp", px, W, H, (int)rowPitch);
+        int saved = save_bmp("dx12_rtx5070.bmp", px, W, H, (int)rowPitch);
+        int pass = check_frame(px, rowPitch, W, H, NULL, NFRAMES - 1);
         ID3D12Resource_Unmap(rbuf, 0, NULL);
-        int pass = ((c[0] + c[1] + c[2]) > 200 && bg[1] > 20 && bg[0] < 30);
+        if (!saved) { fprintf(stderr, "Saving readback failed\n"); return 1; }
         printf("DX12_VKD3D_PASS=%s\n", pass ? "YES" : "NO");
         return pass ? 0 : 2;
     }
