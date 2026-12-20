@@ -81,7 +81,7 @@ export WINEDLLPATH_PREPEND="$DLL_ROOT"
 export WINEDLLPATH="$DLL_ROOT:$WINE_DIR/lib/wine"
 WIN_DLL_X64="Z:${DLL_ROOT//\//\\}\\x86_64-windows"
 export WINEPATH="${WINEPATH:+${WINEPATH};}${WIN_DLL_X64}"
-NV_OVERRIDES="nvapi,nvapi64,nvofapi64,nvcuda=n"
+NV_OVERRIDES="nvapi,nvapi64,nvofapi64=n;nvcuda=b"
 if [[ -f "$DLL_ROOT/x86_64-windows/nvngx.dll" || -f "$DLL_ROOT/x86_64-windows/_nvngx.dll" ]]; then
     NV_OVERRIDES="${NV_OVERRIDES};nvngx,_nvngx=n"
 fi

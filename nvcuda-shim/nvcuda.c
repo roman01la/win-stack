@@ -1,15 +1,13 @@
 /*
- * nvcuda.c — Windows x86_64 CUDA Driver API shim for Wine / Sikarugir
+ * nvcuda.c — Wine builtin Windows x86_64 CUDA Driver API DLL
  *
- * Connects over authenticated local loopback TCP (127.0.0.1:19570 or
- * NVGPU_CUDA_PORT) to nvgpu-brokerd's CUDA RPC service, executing real
- * sm_120 CUDA cubins, LZ4 fatbins, GDDR7 allocations, CE DMA copies,
- * streams, and events on the external NVIDIA GeForce RTX 5070 (GB205).
+ * Zero TCP, zero Winsock, zero auth cookie. Dispatches directly into the paired
+ * macOS x86_64 Unix library (x86_64-unix/nvcuda.so) via Wine's Unix-call ABI
+ * (__wine_unix_call_dispatcher), driving RTX 5070 through libnvgpu_compute.dylib
+ * over nvgpu-brokerd's zero-copy shm + Unix domain socket.
  */
 
 #define WIN32_LEAN_AND_MEAN
-#include <winsock2.h>
-#include <ws2tcpip.h>
 #include <windows.h>
 
 #include <stdint.h>
@@ -17,139 +15,20 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* ---- Wire protocol (matches nvgpu-apple-kext/compute/src/nvgpu_cuda_rpc.h) ---- */
-#define NVGPU_CUDA_RPC_MAGIC        0x43554441U
-#define NVGPU_CUDA_RPC_VER          1U
-#define NVGPU_CUDA_DEFAULT_PORT     19570
-#define NVGPU_CUDA_COOKIE_LEN       16U
+#include "nvcuda_unix.h"
 
-enum {
-    NVGPU_COP_HELLO             = 1,
-    NVGPU_COP_MEM_ALLOC         = 2,
-    NVGPU_COP_MEM_FREE          = 3,
-    NVGPU_COP_MEM_GET_INFO      = 4,
-    NVGPU_COP_MEMCPY_H2D        = 5,
-    NVGPU_COP_MEMCPY_D2H        = 6,
-    NVGPU_COP_MEMCPY_D2D        = 7,
-    NVGPU_COP_MEMSET_D8         = 8,
-    NVGPU_COP_MEMSET_D32        = 9,
-    NVGPU_COP_MODULE_LOAD       = 10,
-    NVGPU_COP_MODULE_UNLOAD     = 11,
-    NVGPU_COP_MODULE_GET_FUNC   = 12,
-    NVGPU_COP_LAUNCH_KERNEL     = 13,
-    NVGPU_COP_STREAM_CREATE     = 14,
-    NVGPU_COP_STREAM_DESTROY    = 15,
-    NVGPU_COP_STREAM_SYNC       = 16,
-    NVGPU_COP_STREAM_WAIT_EVENT = 17,
-    NVGPU_COP_EVENT_CREATE      = 18,
-    NVGPU_COP_EVENT_DESTROY     = 19,
-    NVGPU_COP_EVENT_RECORD      = 20,
-    NVGPU_COP_EVENT_SYNC        = 21,
-    NVGPU_COP_EVENT_ELAPSED     = 22,
-    NVGPU_COP_CTX_SYNC          = 23,
-    NVGPU_COP_PING              = 24,
-};
+/* ---- Wine 11 Unix-callout ABI ---- */
+extern IMAGE_DOS_HEADER __ImageBase;
 
-typedef struct NVGPUCudaHdr {
-    uint32_t magic;
-    uint32_t op;
-    uint32_t payload_len;
-    int32_t  status;
-} NVGPUCudaHdr;
+typedef int32_t  NTSTATUS;
+typedef uint64_t unixlib_handle_t;
+typedef NTSTATUS (WINAPI *pfn_NtQueryVirtualMemory)(
+    HANDLE ProcessHandle, PVOID BaseAddress, uint32_t MemoryInformationClass,
+    PVOID MemoryInformation, SIZE_T MemoryInformationLength, PSIZE_T ReturnLength);
+typedef NTSTATUS (WINAPI *unix_call_dispatcher_t)(
+    unixlib_handle_t handle, unsigned int code, void *args);
 
-typedef struct NVGPUCudaHelloReq {
-    uint32_t version;
-    uint8_t  cookie[NVGPU_CUDA_COOKIE_LEN];
-} NVGPUCudaHelloReq;
-
-typedef struct NVGPUCudaHelloResp {
-    char     device_name[64];
-    uint32_t driver_version;
-    uint32_t cc_major;
-    uint32_t cc_minor;
-    uint32_t mp_count;
-    uint32_t max_warps_per_mp;
-    uint32_t warp_size;
-    uint64_t total_vram;
-    uint64_t free_vram;
-    uint32_t clock_khz;
-    uint32_t mem_clock_khz;
-    uint32_t l2_cache_bytes;
-    uint32_t pad;
-} NVGPUCudaHelloResp;
-
-typedef struct NVGPUCudaMemAllocReq {
-    uint64_t size;
-    uint64_t align;
-} NVGPUCudaMemAllocReq;
-
-typedef struct NVGPUCudaMemAllocResp {
-    uint64_t dev_ptr;
-} NVGPUCudaMemAllocResp;
-
-typedef struct NVGPUCudaMemFreeReq {
-    uint64_t dev_ptr;
-} NVGPUCudaMemFreeReq;
-
-typedef struct NVGPUCudaMemInfoResp {
-    uint64_t free_bytes;
-    uint64_t total_bytes;
-} NVGPUCudaMemInfoResp;
-
-typedef struct NVGPUCudaMemcpyHdr {
-    uint64_t dst;
-    uint64_t src;
-    uint64_t size;
-    uint64_t stream_id;
-} NVGPUCudaMemcpyHdr;
-
-typedef struct NVGPUCudaMemsetReq {
-    uint64_t dst;
-    uint32_t value;
-    uint32_t elem_size;
-    uint64_t count;
-    uint64_t stream_id;
-} NVGPUCudaMemsetReq;
-
-typedef struct NVGPUCudaModResp {
-    uint64_t mod_id;
-} NVGPUCudaModResp;
-
-typedef struct NVGPUCudaGetFuncReq {
-    uint64_t mod_id;
-    char     name[256];
-} NVGPUCudaGetFuncReq;
-
-typedef struct NVGPUCudaGetFuncResp {
-    uint64_t func_id;
-    uint32_t num_gprs;
-    uint32_t smem_size;
-    uint32_t params_offset;
-    uint32_t params_size;
-} NVGPUCudaGetFuncResp;
-
-typedef struct NVGPUCudaLaunchReq {
-    uint64_t func_id;
-    uint32_t grid_x, grid_y, grid_z;
-    uint32_t block_x, block_y, block_z;
-    uint32_t shared_mem_bytes;
-    uint32_t param_bytes;
-    uint64_t stream_id;
-} NVGPUCudaLaunchReq;
-
-typedef struct NVGPUCudaStreamEventReq {
-    uint64_t stream_id;
-    uint64_t event_id;
-    uint64_t event2_id;
-} NVGPUCudaStreamEventReq;
-
-typedef struct NVGPUCudaHandleResp {
-    uint64_t handle;
-} NVGPUCudaHandleResp;
-
-typedef struct NVGPUCudaElapsedResp {
-    float ms;
-} NVGPUCudaElapsedResp;
+#define MemoryWineUnixFuncs 1000U
 
 /* ---- CUDA Driver API types & constants ---- */
 typedef int      CUresult;
@@ -228,35 +107,71 @@ typedef struct FuncCacheEntry {
     uint32_t params_size;
 } FuncCacheEntry;
 
-/* ---- Global connection state ---- */
-static CRITICAL_SECTION g_lock;
-static BOOL             g_cs_inited = FALSE;
-static BOOL             g_wsa_inited = FALSE;
-static BOOL             g_inited = FALSE;
-static SOCKET           g_sock = INVALID_SOCKET;
-static NVGPUCudaHelloResp g_info;
-static CUcontext        g_dummy_ctx = (CUcontext)(uintptr_t)0x5070C0DEULL;
-static CUcontext        g_cur_ctx = NULL;
-static int              g_primary_ref = 0;
+/* ---- Global state ---- */
+static CRITICAL_SECTION       g_lock;
+static BOOL                   g_cs_inited = FALSE;
+static unixlib_handle_t       g_unix_handle = 0;
+static unix_call_dispatcher_t g_unix_dispatch = NULL;
+static BOOL                   g_inited = FALSE;
+static nvgpu_cuda_init_args   g_info;
+static CUcontext              g_dummy_ctx = (CUcontext)(uintptr_t)0x5070C0DEULL;
+static CUcontext              g_cur_ctx = NULL;
+static int                    g_primary_ref = 0;
 
-static FuncCacheEntry  *g_funcs = NULL;
-static size_t           g_func_cnt = 0;
-static size_t           g_func_cap = 0;
+static FuncCacheEntry        *g_funcs = NULL;
+static size_t                 g_func_cnt = 0;
+static size_t                 g_func_cap = 0;
+
+static BOOL ensure_unix_dispatcher_locked(void) {
+    if (g_unix_dispatch && g_unix_handle) return TRUE;
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    if (!ntdll) return FALSE;
+    pfn_NtQueryVirtualMemory pNtQVM =
+        (pfn_NtQueryVirtualMemory)GetProcAddress(ntdll, "NtQueryVirtualMemory");
+    unix_call_dispatcher_t *pdisp =
+        (unix_call_dispatcher_t *)GetProcAddress(ntdll, "__wine_unix_call_dispatcher");
+    if (!pNtQVM || !pdisp || !*pdisp) return FALSE;
+
+    unixlib_handle_t handle = 0;
+    NTSTATUS st = pNtQVM((HANDLE)(intptr_t)-1, &__ImageBase, MemoryWineUnixFuncs,
+                         &handle, sizeof(handle), NULL);
+    if (st != 0 || handle == 0) return FALSE;
+
+    g_unix_handle = handle;
+    g_unix_dispatch = *pdisp;
+    return TRUE;
+}
+
+static inline NTSTATUS unix_call(unsigned int op, void *args) {
+    return g_unix_dispatch(g_unix_handle, op, args);
+}
+
+static CUresult ensure_inited_locked(void) {
+    if (g_inited && g_unix_dispatch && g_unix_handle)
+        return CUDA_SUCCESS;
+    if (!ensure_unix_dispatcher_locked())
+        return CUDA_ERROR_NO_DEVICE;
+    memset(&g_info, 0, sizeof(g_info));
+    if (unix_call(NVGPU_CUDA_OP_INIT, &g_info) != 0)
+        return CUDA_ERROR_NO_DEVICE;
+    if (g_info.cu_result != CUDA_SUCCESS)
+        return g_info.cu_result;
+    g_inited = TRUE;
+    return CUDA_SUCCESS;
+}
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     (void)hinst;
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(hinst);
         InitializeCriticalSection(&g_lock);
         g_cs_inited = TRUE;
     } else if (reason == DLL_PROCESS_DETACH) {
-        if (g_sock != INVALID_SOCKET) {
-            closesocket(g_sock);
-            g_sock = INVALID_SOCKET;
-        }
-        if (g_wsa_inited) {
-            WSACleanup();
-            g_wsa_inited = FALSE;
+        if (g_inited && g_unix_dispatch && g_unix_handle) {
+            nvgpu_cuda_result_args a = { 0, 0 };
+            (void)unix_call(NVGPU_CUDA_OP_SHUTDOWN, &a);
+            g_inited = FALSE;
         }
         free(g_funcs);
         g_funcs = NULL;
@@ -268,121 +183,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     return TRUE;
 }
 
-static int tcp_send_all(SOCKET s, const void *buf, size_t len) {
-    const uint8_t *p = (const uint8_t *)buf;
-    while (len > 0) {
-        int chunk = len > (size_t)0x40000000U ? 0x40000000 : (int)len;
-        int n = send(s, (const char *)p, chunk, 0);
-        if (n <= 0) return -1;
-        p += n;
-        len -= (size_t)n;
-    }
-    return 0;
-}
-
-static int tcp_recv_all(SOCKET s, void *buf, size_t len) {
-    uint8_t *p = (uint8_t *)buf;
-    while (len > 0) {
-        int chunk = len > (size_t)0x40000000U ? 0x40000000 : (int)len;
-        int n = recv(s, (char *)p, chunk, 0);
-        if (n <= 0) return -1;
-        p += n;
-        len -= (size_t)n;
-    }
-    return 0;
-}
-
-static int load_auth_cookie(uint8_t out[NVGPU_CUDA_COOKIE_LEN]) {
-    const char *env = getenv("NVGPU_CUDA_COOKIE");
-    if (env && strlen(env) == NVGPU_CUDA_COOKIE_LEN * 2) {
-        for (size_t i = 0; i < NVGPU_CUDA_COOKIE_LEN; i++) {
-            unsigned int byte = 0;
-            if (sscanf(env + i * 2, "%02x", &byte) != 1)
-                return -1;
-            out[i] = (uint8_t)byte;
-        }
-        return 0;
-    }
-    const char *paths[] = {
-        "Z:\\tmp\\nvgpu_cuda_cookie",
-        "/tmp/nvgpu_cuda_cookie",
-    };
-    for (size_t i = 0; i < 2; i++) {
-        FILE *fp = fopen(paths[i], "rb");
-        if (fp) {
-            size_t n = fread(out, 1, NVGPU_CUDA_COOKIE_LEN, fp);
-            fclose(fp);
-            if (n == NVGPU_CUDA_COOKIE_LEN)
-                return 0;
-        }
-    }
-    return -1;
-}
-
-static CUresult rpc_call_locked(uint32_t op,
-                                const void *req_hdr, size_t req_hdr_len,
-                                const void *req_body, size_t req_body_len,
-                                void *resp_buf, size_t resp_cap, uint32_t *out_resp_len) {
-    if (g_sock == INVALID_SOCKET)
-        return CUDA_ERROR_NOT_INITIALIZED;
-
-    NVGPUCudaHdr hdr = {
-        .magic = NVGPU_CUDA_RPC_MAGIC,
-        .op = op,
-        .payload_len = (uint32_t)(req_hdr_len + req_body_len),
-        .status = 0,
-    };
-    if (tcp_send_all(g_sock, &hdr, sizeof(hdr)) != 0 ||
-        (req_hdr_len > 0 && tcp_send_all(g_sock, req_hdr, req_hdr_len) != 0) ||
-        (req_body_len > 0 && tcp_send_all(g_sock, req_body, req_body_len) != 0)) {
-        closesocket(g_sock);
-        g_sock = INVALID_SOCKET;
-        return CUDA_ERROR_UNKNOWN;
-    }
-
-    NVGPUCudaHdr rh;
-    if (tcp_recv_all(g_sock, &rh, sizeof(rh)) != 0 || rh.magic != NVGPU_CUDA_RPC_MAGIC) {
-        closesocket(g_sock);
-        g_sock = INVALID_SOCKET;
-        return CUDA_ERROR_UNKNOWN;
-    }
-
-    size_t to_read = rh.payload_len;
-    if (resp_buf && to_read <= resp_cap) {
-        if (to_read > 0 && tcp_recv_all(g_sock, resp_buf, to_read) != 0) {
-            closesocket(g_sock);
-            g_sock = INVALID_SOCKET;
-            return CUDA_ERROR_UNKNOWN;
-        }
-        if (out_resp_len) *out_resp_len = (uint32_t)to_read;
-    } else if (to_read > 0) {
-        /* Copy what fits and drain the rest */
-        size_t keep = (resp_buf && resp_cap > 0) ? (to_read < resp_cap ? to_read : resp_cap) : 0;
-        if (keep > 0 && tcp_recv_all(g_sock, resp_buf, keep) != 0) {
-            closesocket(g_sock);
-            g_sock = INVALID_SOCKET;
-            return CUDA_ERROR_UNKNOWN;
-        }
-        size_t rem = to_read - keep;
-        uint8_t sink[4096];
-        while (rem > 0) {
-            size_t chunk = rem > sizeof(sink) ? sizeof(sink) : rem;
-            if (tcp_recv_all(g_sock, sink, chunk) != 0) {
-                closesocket(g_sock);
-                g_sock = INVALID_SOCKET;
-                return CUDA_ERROR_UNKNOWN;
-            }
-            rem -= chunk;
-        }
-        if (out_resp_len) *out_resp_len = (uint32_t)keep;
-    } else {
-        if (out_resp_len) *out_resp_len = 0;
-    }
-
-    return rh.status;
-}
-
-static void cache_func_locked(const NVGPUCudaGetFuncResp *fr) {
+static void cache_func_locked(const nvgpu_cuda_get_func_args *fr) {
     for (size_t i = 0; i < g_func_cnt; i++) {
         if (g_funcs[i].func_id == fr->func_id) {
             g_funcs[i].num_gprs = fr->num_gprs;
@@ -416,62 +217,6 @@ static const FuncCacheEntry *lookup_func_locked(uint64_t func_id) {
     return NULL;
 }
 
-static CUresult ensure_connected_locked(void) {
-    if (g_inited && g_sock != INVALID_SOCKET)
-        return CUDA_SUCCESS;
-
-    if (!g_wsa_inited) {
-        WSADATA wd;
-        if (WSAStartup(MAKEWORD(2, 2), &wd) != 0)
-            return CUDA_ERROR_NO_DEVICE;
-        g_wsa_inited = TRUE;
-    }
-
-    uint8_t cookie[NVGPU_CUDA_COOKIE_LEN];
-    if (load_auth_cookie(cookie) != 0)
-        return CUDA_ERROR_NO_DEVICE;
-
-    const char *port_env = getenv("NVGPU_CUDA_PORT");
-    int port = (port_env && port_env[0]) ? atoi(port_env) : NVGPU_CUDA_DEFAULT_PORT;
-    if (port <= 0 || port > 65535)
-        port = NVGPU_CUDA_DEFAULT_PORT;
-
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s == INVALID_SOCKET)
-        return CUDA_ERROR_NO_DEVICE;
-
-    int one = 1;
-    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
-
-    struct sockaddr_in sin;
-    memset(&sin, 0, sizeof(sin));
-    sin.sin_family = AF_INET;
-    sin.sin_port = htons((uint16_t)port);
-    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-    if (connect(s, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
-        closesocket(s);
-        return CUDA_ERROR_NO_DEVICE;
-    }
-
-    g_sock = s;
-    NVGPUCudaHelloReq hreq;
-    hreq.version = NVGPU_CUDA_RPC_VER;
-    memcpy(hreq.cookie, cookie, NVGPU_CUDA_COOKIE_LEN);
-    uint32_t rlen = 0;
-    CUresult st = rpc_call_locked(NVGPU_COP_HELLO, &hreq, sizeof(hreq), NULL, 0,
-                                  &g_info, sizeof(g_info), &rlen);
-    if (st != CUDA_SUCCESS || rlen < sizeof(g_info)) {
-        if (g_sock != INVALID_SOCKET) {
-            closesocket(g_sock);
-            g_sock = INVALID_SOCKET;
-        }
-        return st != CUDA_SUCCESS ? st : CUDA_ERROR_UNKNOWN;
-    }
-    g_inited = TRUE;
-    return CUDA_SUCCESS;
-}
-
 /* ---- Error strings ---- */
 static const char *err_name(CUresult err) {
     switch (err) {
@@ -497,7 +242,7 @@ static const char *err_name(CUresult err) {
 CUresult WINAPI cuInit(unsigned int Flags) {
     (void)Flags;
     EnterCriticalSection(&g_lock);
-    CUresult st = ensure_connected_locked();
+    CUresult st = ensure_inited_locked();
     LeaveCriticalSection(&g_lock);
     return st;
 }
@@ -528,7 +273,7 @@ CUresult WINAPI cuGetErrorString(CUresult error, const char **pStr) {
 CUresult WINAPI cuDeviceGetCount(int *count) {
     if (!count) return CUDA_ERROR_INVALID_VALUE;
     EnterCriticalSection(&g_lock);
-    CUresult st = ensure_connected_locked();
+    CUresult st = ensure_inited_locked();
     LeaveCriticalSection(&g_lock);
     *count = (st == CUDA_SUCCESS) ? 1 : 0;
     return st;
@@ -545,7 +290,7 @@ CUresult WINAPI cuDeviceGetName(char *name, int len, CUdevice dev) {
     if (!name || len <= 0) return CUDA_ERROR_INVALID_VALUE;
     if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
     EnterCriticalSection(&g_lock);
-    CUresult st = ensure_connected_locked();
+    CUresult st = ensure_inited_locked();
     if (st == CUDA_SUCCESS) {
         snprintf(name, (size_t)len, "%s", g_info.device_name[0] ? g_info.device_name : "NVIDIA GeForce RTX 5070");
     }
@@ -557,7 +302,7 @@ CUresult WINAPI cuDeviceTotalMem_v2(size_t *bytes, CUdevice dev) {
     if (!bytes) return CUDA_ERROR_INVALID_VALUE;
     if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
     EnterCriticalSection(&g_lock);
-    CUresult st = ensure_connected_locked();
+    CUresult st = ensure_inited_locked();
     if (st == CUDA_SUCCESS) *bytes = (size_t)g_info.total_vram;
     LeaveCriticalSection(&g_lock);
     return st;
@@ -574,7 +319,7 @@ CUresult WINAPI cuDeviceTotalMem(unsigned int *bytes, CUdevice dev) {
 CUresult WINAPI cuDeviceComputeCapability(int *major, int *minor, CUdevice dev) {
     if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
     EnterCriticalSection(&g_lock);
-    CUresult st = ensure_connected_locked();
+    CUresult st = ensure_inited_locked();
     if (st == CUDA_SUCCESS) {
         if (major) *major = (int)g_info.cc_major;
         if (minor) *minor = (int)g_info.cc_minor;
@@ -587,42 +332,42 @@ CUresult WINAPI cuDeviceGetAttribute(int *pi, int attrib, CUdevice dev) {
     if (!pi) return CUDA_ERROR_INVALID_VALUE;
     if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
     EnterCriticalSection(&g_lock);
-    CUresult st = ensure_connected_locked();
+    CUresult st = ensure_inited_locked();
     if (st != CUDA_SUCCESS) {
         LeaveCriticalSection(&g_lock);
         return st;
     }
     int v = 0;
     switch (attrib) {
-    case CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK:             v = 1024; break;
-    case CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X:                   v = 1024; break;
-    case CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Y:                   v = 1024; break;
-    case CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Z:                   v = 64; break;
-    case CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X:                    v = 0x7FFFFFFF; break;
-    case CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y:                    v = 65535; break;
-    case CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z:                    v = 65535; break;
-    case CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK:       v = 49152; break;
-    case CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: v = 232448; break;
+    case CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK:                v = 1024; break;
+    case CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X:                      v = 1024; break;
+    case CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Y:                      v = 1024; break;
+    case CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Z:                      v = 64; break;
+    case CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X:                       v = 0x7FFFFFFF; break;
+    case CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y:                       v = 65535; break;
+    case CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z:                       v = 65535; break;
+    case CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK:          v = 49152; break;
+    case CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN:    v = 232448; break;
     case CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: v = 233472; break;
-    case CU_DEVICE_ATTRIBUTE_TOTAL_CONSTANT_MEMORY:             v = 65536; break;
-    case CU_DEVICE_ATTRIBUTE_WARP_SIZE:                         v = (int)(g_info.warp_size ? g_info.warp_size : 32); break;
-    case CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK:           v = 65536; break;
-    case CU_DEVICE_ATTRIBUTE_CLOCK_RATE:                        v = (int)g_info.clock_khz; break;
-    case CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE:                 v = (int)g_info.mem_clock_khz; break;
-    case CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH:           v = 192; break;
-    case CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE:                     v = (int)g_info.l2_cache_bytes; break;
-    case CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT:              v = (int)g_info.mp_count; break;
-    case CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR:    v = (int)(g_info.max_warps_per_mp * 32U); break;
-    case CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR:          v = (int)g_info.cc_major; break;
-    case CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR:          v = (int)g_info.cc_minor; break;
-    case CU_DEVICE_ATTRIBUTE_CONCURRENT_KERNELS:                v = 1; break;
-    case CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY:               v = 1; break;
-    case CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT:                v = 2; break;
-    case CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING:                v = 1; break;
-    case CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: v = 1; break;
-    case CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY:                    v = 0; break;
-    case CU_DEVICE_ATTRIBUTE_INTEGRATED:                        v = 0; break;
-    default:                                                    v = 0; break;
+    case CU_DEVICE_ATTRIBUTE_TOTAL_CONSTANT_MEMORY:                v = 65536; break;
+    case CU_DEVICE_ATTRIBUTE_WARP_SIZE:                            v = (int)(g_info.warp_size ? g_info.warp_size : 32); break;
+    case CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK:              v = 65536; break;
+    case CU_DEVICE_ATTRIBUTE_CLOCK_RATE:                           v = (int)g_info.clock_khz; break;
+    case CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE:                    v = (int)g_info.mem_clock_khz; break;
+    case CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH:              v = 192; break;
+    case CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE:                        v = (int)g_info.l2_cache_bytes; break;
+    case CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT:                 v = (int)g_info.mp_count; break;
+    case CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR:       v = (int)(g_info.max_warps_per_mp * 32U); break;
+    case CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR:             v = (int)g_info.cc_major; break;
+    case CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR:             v = (int)g_info.cc_minor; break;
+    case CU_DEVICE_ATTRIBUTE_CONCURRENT_KERNELS:                   v = 1; break;
+    case CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY:                  v = 1; break;
+    case CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT:                   v = 2; break;
+    case CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING:                   v = 1; break;
+    case CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED:  v = 1; break;
+    case CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY:                       v = 0; break;
+    case CU_DEVICE_ATTRIBUTE_INTEGRATED:                           v = 0; break;
+    default:                                                       v = 0; break;
     }
     *pi = v;
     LeaveCriticalSection(&g_lock);
@@ -647,7 +392,7 @@ CUresult WINAPI cuCtxCreate_v2(CUcontext *pctx, unsigned int flags, CUdevice dev
     (void)flags;
     if (!pctx || dev != 0) return CUDA_ERROR_INVALID_VALUE;
     EnterCriticalSection(&g_lock);
-    CUresult st = ensure_connected_locked();
+    CUresult st = ensure_inited_locked();
     if (st == CUDA_SUCCESS) {
         g_cur_ctx = g_dummy_ctx;
         *pctx = g_dummy_ctx;
@@ -663,8 +408,10 @@ CUresult WINAPI cuCtxCreate(CUcontext *pctx, unsigned int flags, CUdevice dev) {
 CUresult WINAPI cuCtxDestroy_v2(CUcontext ctx) {
     (void)ctx;
     EnterCriticalSection(&g_lock);
-    if (g_inited && g_sock != INVALID_SOCKET)
-        (void)rpc_call_locked(NVGPU_COP_CTX_SYNC, NULL, 0, NULL, 0, NULL, 0, NULL);
+    if (g_inited && g_unix_dispatch && g_unix_handle) {
+        nvgpu_cuda_result_args a = { 0, 0 };
+        (void)unix_call(NVGPU_CUDA_OP_CTX_SYNC, &a);
+    }
     g_cur_ctx = NULL;
     LeaveCriticalSection(&g_lock);
     return CUDA_SUCCESS;
@@ -712,7 +459,12 @@ CUresult WINAPI cuCtxGetApiVersion(CUcontext ctx, unsigned int *version) {
 
 CUresult WINAPI cuCtxSynchronize(void) {
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_CTX_SYNC, NULL, 0, NULL, 0, NULL, 0, NULL);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        nvgpu_cuda_result_args a = { 0, 0 };
+        (void)unix_call(NVGPU_CUDA_OP_CTX_SYNC, &a);
+        st = a.cu_result;
+    }
     LeaveCriticalSection(&g_lock);
     return st;
 }
@@ -720,7 +472,7 @@ CUresult WINAPI cuCtxSynchronize(void) {
 CUresult WINAPI cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
     if (!pctx || dev != 0) return CUDA_ERROR_INVALID_VALUE;
     EnterCriticalSection(&g_lock);
-    CUresult st = ensure_connected_locked();
+    CUresult st = ensure_inited_locked();
     if (st == CUDA_SUCCESS) {
         g_primary_ref++;
         g_cur_ctx = g_dummy_ctx;
@@ -754,14 +506,15 @@ CUresult WINAPI cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int *flags, in
 /* ---- Memory ---- */
 CUresult WINAPI cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
     if (!dptr) return CUDA_ERROR_INVALID_VALUE;
-    NVGPUCudaMemAllocReq req = { .size = (uint64_t)bytesize, .align = 65536ULL };
-    NVGPUCudaMemAllocResp resp = { 0 };
-    uint32_t rlen = 0;
+    nvgpu_cuda_mem_alloc_args a = { .size = (uint64_t)bytesize, .align = 65536ULL };
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_MEM_ALLOC, &req, sizeof(req), NULL, 0,
-                                  &resp, sizeof(resp), &rlen);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        (void)unix_call(NVGPU_CUDA_OP_MEM_ALLOC, &a);
+        st = a.cu_result;
+    }
     LeaveCriticalSection(&g_lock);
-    if (st == CUDA_SUCCESS) *dptr = resp.dev_ptr;
+    if (st == CUDA_SUCCESS) *dptr = a.dev_ptr;
     return st;
 }
 
@@ -770,9 +523,13 @@ CUresult WINAPI cuMemAlloc(CUdeviceptr *dptr, unsigned int bytesize) {
 }
 
 CUresult WINAPI cuMemFree_v2(CUdeviceptr dptr) {
-    NVGPUCudaMemFreeReq req = { .dev_ptr = dptr };
+    nvgpu_cuda_mem_free_args a = { .dev_ptr = dptr };
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_MEM_FREE, &req, sizeof(req), NULL, 0, NULL, 0, NULL);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        (void)unix_call(NVGPU_CUDA_OP_MEM_FREE, &a);
+        st = a.cu_result;
+    }
     LeaveCriticalSection(&g_lock);
     return st;
 }
@@ -782,15 +539,17 @@ CUresult WINAPI cuMemFree(CUdeviceptr dptr) {
 }
 
 CUresult WINAPI cuMemGetInfo_v2(size_t *free_b, size_t *total_b) {
-    NVGPUCudaMemInfoResp resp = { 0, 0 };
-    uint32_t rlen = 0;
+    nvgpu_cuda_mem_info_args a = { 0 };
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_MEM_GET_INFO, NULL, 0, NULL, 0,
-                                  &resp, sizeof(resp), &rlen);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        (void)unix_call(NVGPU_CUDA_OP_MEM_GET_INFO, &a);
+        st = a.cu_result;
+    }
     LeaveCriticalSection(&g_lock);
     if (st == CUDA_SUCCESS) {
-        if (free_b) *free_b = (size_t)resp.free_bytes;
-        if (total_b) *total_b = (size_t)resp.total_bytes;
+        if (free_b) *free_b = (size_t)a.free_bytes;
+        if (total_b) *total_b = (size_t)a.total_bytes;
     }
     return st;
 }
@@ -807,15 +566,18 @@ CUresult WINAPI cuMemGetInfo(unsigned int *free_b, unsigned int *total_b) {
 
 CUresult WINAPI cuMemcpyHtoDAsync_v2(CUdeviceptr dstDevice, const void *srcHost, size_t ByteCount, CUstream hStream) {
     if (ByteCount > 0 && !srcHost) return CUDA_ERROR_INVALID_VALUE;
-    NVGPUCudaMemcpyHdr req = {
+    nvgpu_cuda_memcpy_args a = {
         .dst = dstDevice,
-        .src = 0,
+        .src = (uint64_t)(uintptr_t)srcHost,
         .size = (uint64_t)ByteCount,
         .stream_id = (uint64_t)(uintptr_t)hStream,
     };
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_MEMCPY_H2D, &req, sizeof(req),
-                                  srcHost, ByteCount, NULL, 0, NULL);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        (void)unix_call(NVGPU_CUDA_OP_MEMCPY_H2D, &a);
+        st = a.cu_result;
+    }
     LeaveCriticalSection(&g_lock);
     return st;
 }
@@ -830,16 +592,18 @@ CUresult WINAPI cuMemcpyHtoD(CUdeviceptr dstDevice, const void *srcHost, unsigne
 
 CUresult WINAPI cuMemcpyDtoHAsync_v2(void *dstHost, CUdeviceptr srcDevice, size_t ByteCount, CUstream hStream) {
     if (ByteCount > 0 && !dstHost) return CUDA_ERROR_INVALID_VALUE;
-    NVGPUCudaMemcpyHdr req = {
-        .dst = 0,
+    nvgpu_cuda_memcpy_args a = {
+        .dst = (uint64_t)(uintptr_t)dstHost,
         .src = srcDevice,
         .size = (uint64_t)ByteCount,
         .stream_id = (uint64_t)(uintptr_t)hStream,
     };
-    uint32_t rlen = 0;
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_MEMCPY_D2H, &req, sizeof(req), NULL, 0,
-                                  dstHost, ByteCount, &rlen);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        (void)unix_call(NVGPU_CUDA_OP_MEMCPY_D2H, &a);
+        st = a.cu_result;
+    }
     LeaveCriticalSection(&g_lock);
     return st;
 }
@@ -853,14 +617,18 @@ CUresult WINAPI cuMemcpyDtoH(void *dstHost, CUdeviceptr srcDevice, unsigned int 
 }
 
 CUresult WINAPI cuMemcpyDtoDAsync_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t ByteCount, CUstream hStream) {
-    NVGPUCudaMemcpyHdr req = {
+    nvgpu_cuda_memcpy_args a = {
         .dst = dstDevice,
         .src = srcDevice,
         .size = (uint64_t)ByteCount,
         .stream_id = (uint64_t)(uintptr_t)hStream,
     };
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_MEMCPY_D2D, &req, sizeof(req), NULL, 0, NULL, 0, NULL);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        (void)unix_call(NVGPU_CUDA_OP_MEMCPY_D2D, &a);
+        st = a.cu_result;
+    }
     LeaveCriticalSection(&g_lock);
     return st;
 }
@@ -870,12 +638,16 @@ CUresult WINAPI cuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, si
 }
 
 CUresult WINAPI cuMemsetD8Async(CUdeviceptr dstDevice, unsigned char uc, size_t N, CUstream hStream) {
-    NVGPUCudaMemsetReq req = {
-        .dst = dstDevice, .value = uc, .elem_size = 1,
+    nvgpu_cuda_memset_args a = {
+        .dst = dstDevice, .value = uc,
         .count = (uint64_t)N, .stream_id = (uint64_t)(uintptr_t)hStream,
     };
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_MEMSET_D8, &req, sizeof(req), NULL, 0, NULL, 0, NULL);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        (void)unix_call(NVGPU_CUDA_OP_MEMSET_D8, &a);
+        st = a.cu_result;
+    }
     LeaveCriticalSection(&g_lock);
     return st;
 }
@@ -885,12 +657,16 @@ CUresult WINAPI cuMemsetD8_v2(CUdeviceptr dstDevice, unsigned char uc, size_t N)
 }
 
 CUresult WINAPI cuMemsetD32Async(CUdeviceptr dstDevice, unsigned int ui, size_t N, CUstream hStream) {
-    NVGPUCudaMemsetReq req = {
-        .dst = dstDevice, .value = ui, .elem_size = 4,
+    nvgpu_cuda_memset_args a = {
+        .dst = dstDevice, .value = ui,
         .count = (uint64_t)N, .stream_id = (uint64_t)(uintptr_t)hStream,
     };
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_MEMSET_D32, &req, sizeof(req), NULL, 0, NULL, 0, NULL);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        (void)unix_call(NVGPU_CUDA_OP_MEMSET_D32, &a);
+        st = a.cu_result;
+    }
     LeaveCriticalSection(&g_lock);
     return st;
 }
@@ -902,7 +678,6 @@ CUresult WINAPI cuMemsetD32_v2(CUdeviceptr dstDevice, unsigned int ui, size_t N)
 /* ---- Modules & Functions ---- */
 CUresult WINAPI cuModuleLoadData(CUmodule *module, const void *image) {
     if (!module || !image) return CUDA_ERROR_INVALID_VALUE;
-    /* Infer size for known containers: NVS1, Fatbin (0xBA55ED50), or ELF64 */
     size_t sz = 0;
     const uint8_t *p = (const uint8_t *)image;
     uint32_t magic = 0;
@@ -938,13 +713,18 @@ CUresult WINAPI cuModuleLoadData(CUmodule *module, const void *image) {
         return CUDA_ERROR_INVALID_IMAGE;
     }
 
-    NVGPUCudaModResp resp = { 0 };
-    uint32_t rlen = 0;
+    nvgpu_cuda_module_load_args a = {
+        .image_ptr = (uint64_t)(uintptr_t)image,
+        .image_size = (uint64_t)sz,
+    };
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_MODULE_LOAD, NULL, 0, image, sz,
-                                  &resp, sizeof(resp), &rlen);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        (void)unix_call(NVGPU_CUDA_OP_MODULE_LOAD, &a);
+        st = a.cu_result;
+    }
     LeaveCriticalSection(&g_lock);
-    if (st == CUDA_SUCCESS) *module = (CUmodule)(uintptr_t)resp.mod_id;
+    if (st == CUDA_SUCCESS) *module = (CUmodule)(uintptr_t)a.mod_id;
     return st;
 }
 
@@ -980,40 +760,49 @@ CUresult WINAPI cuModuleLoad(CUmodule *module, const char *fname) {
         free(buf);
         return CUDA_ERROR_INVALID_IMAGE;
     }
-    NVGPUCudaModResp resp = { 0 };
-    uint32_t rlen = 0;
+    nvgpu_cuda_module_load_args a = {
+        .image_ptr = (uint64_t)(uintptr_t)buf,
+        .image_size = (uint64_t)sz,
+    };
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_MODULE_LOAD, NULL, 0, buf, (size_t)sz,
-                                  &resp, sizeof(resp), &rlen);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        (void)unix_call(NVGPU_CUDA_OP_MODULE_LOAD, &a);
+        st = a.cu_result;
+    }
     LeaveCriticalSection(&g_lock);
     free(buf);
-    if (st == CUDA_SUCCESS) *module = (CUmodule)(uintptr_t)resp.mod_id;
+    if (st == CUDA_SUCCESS) *module = (CUmodule)(uintptr_t)a.mod_id;
     return st;
 }
 
 CUresult WINAPI cuModuleUnload(CUmodule hmod) {
-    uint64_t mid = (uint64_t)(uintptr_t)hmod;
+    nvgpu_cuda_module_unload_args a = { .mod_id = (uint64_t)(uintptr_t)hmod };
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_MODULE_UNLOAD, &mid, sizeof(mid), NULL, 0, NULL, 0, NULL);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        (void)unix_call(NVGPU_CUDA_OP_MODULE_UNLOAD, &a);
+        st = a.cu_result;
+    }
     LeaveCriticalSection(&g_lock);
     return st;
 }
 
 CUresult WINAPI cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name) {
     if (!hfunc || !name) return CUDA_ERROR_INVALID_VALUE;
-    NVGPUCudaGetFuncReq req;
-    memset(&req, 0, sizeof(req));
-    req.mod_id = (uint64_t)(uintptr_t)hmod;
-    snprintf(req.name, sizeof(req.name), "%s", name);
-    NVGPUCudaGetFuncResp resp;
-    memset(&resp, 0, sizeof(resp));
-    uint32_t rlen = 0;
+    nvgpu_cuda_get_func_args a;
+    memset(&a, 0, sizeof(a));
+    a.mod_id = (uint64_t)(uintptr_t)hmod;
+    snprintf(a.name, sizeof(a.name), "%s", name);
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_MODULE_GET_FUNC, &req, sizeof(req), NULL, 0,
-                                  &resp, sizeof(resp), &rlen);
+    CUresult st = ensure_inited_locked();
     if (st == CUDA_SUCCESS) {
-        cache_func_locked(&resp);
-        *hfunc = (CUfunction)(uintptr_t)resp.func_id;
+        (void)unix_call(NVGPU_CUDA_OP_MODULE_GET_FUNC, &a);
+        st = a.cu_result;
+        if (st == CUDA_SUCCESS) {
+            cache_func_locked(&a);
+            *hfunc = (CUfunction)(uintptr_t)a.func_id;
+        }
     }
     LeaveCriticalSection(&g_lock);
     return st;
@@ -1086,7 +875,7 @@ CUresult WINAPI cuLaunchKernel(CUfunction f,
         }
     }
 
-    NVGPUCudaLaunchReq req = {
+    nvgpu_cuda_launch_args a = {
         .func_id = (uint64_t)(uintptr_t)f,
         .grid_x = gridDimX ? gridDimX : 1U,
         .grid_y = gridDimY ? gridDimY : 1U,
@@ -1095,13 +884,17 @@ CUresult WINAPI cuLaunchKernel(CUfunction f,
         .block_y = blockDimY ? blockDimY : 1U,
         .block_z = blockDimZ ? blockDimZ : 1U,
         .shared_mem_bytes = sharedMemBytes,
-        .param_bytes = psize,
+        .params_ptr = (uint64_t)(uintptr_t)pbytes,
+        .params_size = psize,
         .stream_id = (uint64_t)(uintptr_t)hStream,
     };
 
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_LAUNCH_KERNEL, &req, sizeof(req),
-                                  pbytes, psize, NULL, 0, NULL);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        (void)unix_call(NVGPU_CUDA_OP_LAUNCH_KERNEL, &a);
+        st = a.cu_result;
+    }
     LeaveCriticalSection(&g_lock);
     free(temp_buf);
     return st;
@@ -1111,20 +904,26 @@ CUresult WINAPI cuLaunchKernel(CUfunction f,
 CUresult WINAPI cuStreamCreate(CUstream *phStream, unsigned int Flags) {
     (void)Flags;
     if (!phStream) return CUDA_ERROR_INVALID_VALUE;
-    NVGPUCudaHandleResp resp = { 0 };
-    uint32_t rlen = 0;
+    nvgpu_cuda_stream_event_args a = { 0 };
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_STREAM_CREATE, NULL, 0, NULL, 0,
-                                  &resp, sizeof(resp), &rlen);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        (void)unix_call(NVGPU_CUDA_OP_STREAM_CREATE, &a);
+        st = a.cu_result;
+    }
     LeaveCriticalSection(&g_lock);
-    if (st == CUDA_SUCCESS) *phStream = (CUstream)(uintptr_t)resp.handle;
+    if (st == CUDA_SUCCESS) *phStream = (CUstream)(uintptr_t)a.out_handle;
     return st;
 }
 
 CUresult WINAPI cuStreamDestroy_v2(CUstream hStream) {
-    NVGPUCudaStreamEventReq req = { .stream_id = (uint64_t)(uintptr_t)hStream };
+    nvgpu_cuda_stream_event_args a = { .stream_id = (uint64_t)(uintptr_t)hStream };
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_STREAM_DESTROY, &req, sizeof(req), NULL, 0, NULL, 0, NULL);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        (void)unix_call(NVGPU_CUDA_OP_STREAM_DESTROY, &a);
+        st = a.cu_result;
+    }
     LeaveCriticalSection(&g_lock);
     return st;
 }
@@ -1134,21 +933,29 @@ CUresult WINAPI cuStreamDestroy(CUstream hStream) {
 }
 
 CUresult WINAPI cuStreamSynchronize(CUstream hStream) {
-    NVGPUCudaStreamEventReq req = { .stream_id = (uint64_t)(uintptr_t)hStream };
+    nvgpu_cuda_stream_event_args a = { .stream_id = (uint64_t)(uintptr_t)hStream };
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_STREAM_SYNC, &req, sizeof(req), NULL, 0, NULL, 0, NULL);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        (void)unix_call(NVGPU_CUDA_OP_STREAM_SYNC, &a);
+        st = a.cu_result;
+    }
     LeaveCriticalSection(&g_lock);
     return st;
 }
 
 CUresult WINAPI cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags) {
     (void)Flags;
-    NVGPUCudaStreamEventReq req = {
+    nvgpu_cuda_stream_event_args a = {
         .stream_id = (uint64_t)(uintptr_t)hStream,
         .event_id = (uint64_t)(uintptr_t)hEvent,
     };
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_STREAM_WAIT_EVENT, &req, sizeof(req), NULL, 0, NULL, 0, NULL);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        (void)unix_call(NVGPU_CUDA_OP_STREAM_WAIT_EVENT, &a);
+        st = a.cu_result;
+    }
     LeaveCriticalSection(&g_lock);
     return st;
 }
@@ -1156,20 +963,26 @@ CUresult WINAPI cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int
 CUresult WINAPI cuEventCreate(CUevent *phEvent, unsigned int Flags) {
     (void)Flags;
     if (!phEvent) return CUDA_ERROR_INVALID_VALUE;
-    NVGPUCudaHandleResp resp = { 0 };
-    uint32_t rlen = 0;
+    nvgpu_cuda_stream_event_args a = { 0 };
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_EVENT_CREATE, NULL, 0, NULL, 0,
-                                  &resp, sizeof(resp), &rlen);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        (void)unix_call(NVGPU_CUDA_OP_EVENT_CREATE, &a);
+        st = a.cu_result;
+    }
     LeaveCriticalSection(&g_lock);
-    if (st == CUDA_SUCCESS) *phEvent = (CUevent)(uintptr_t)resp.handle;
+    if (st == CUDA_SUCCESS) *phEvent = (CUevent)(uintptr_t)a.out_handle;
     return st;
 }
 
 CUresult WINAPI cuEventDestroy_v2(CUevent hEvent) {
-    NVGPUCudaStreamEventReq req = { .event_id = (uint64_t)(uintptr_t)hEvent };
+    nvgpu_cuda_stream_event_args a = { .event_id = (uint64_t)(uintptr_t)hEvent };
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_EVENT_DESTROY, &req, sizeof(req), NULL, 0, NULL, 0, NULL);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        (void)unix_call(NVGPU_CUDA_OP_EVENT_DESTROY, &a);
+        st = a.cu_result;
+    }
     LeaveCriticalSection(&g_lock);
     return st;
 }
@@ -1179,37 +992,46 @@ CUresult WINAPI cuEventDestroy(CUevent hEvent) {
 }
 
 CUresult WINAPI cuEventRecord(CUevent hEvent, CUstream hStream) {
-    NVGPUCudaStreamEventReq req = {
+    nvgpu_cuda_stream_event_args a = {
         .stream_id = (uint64_t)(uintptr_t)hStream,
         .event_id = (uint64_t)(uintptr_t)hEvent,
     };
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_EVENT_RECORD, &req, sizeof(req), NULL, 0, NULL, 0, NULL);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        (void)unix_call(NVGPU_CUDA_OP_EVENT_RECORD, &a);
+        st = a.cu_result;
+    }
     LeaveCriticalSection(&g_lock);
     return st;
 }
 
 CUresult WINAPI cuEventSynchronize(CUevent hEvent) {
-    NVGPUCudaStreamEventReq req = { .event_id = (uint64_t)(uintptr_t)hEvent };
+    nvgpu_cuda_stream_event_args a = { .event_id = (uint64_t)(uintptr_t)hEvent };
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_EVENT_SYNC, &req, sizeof(req), NULL, 0, NULL, 0, NULL);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        (void)unix_call(NVGPU_CUDA_OP_EVENT_SYNC, &a);
+        st = a.cu_result;
+    }
     LeaveCriticalSection(&g_lock);
     return st;
 }
 
 CUresult WINAPI cuEventElapsedTime(float *pMilliseconds, CUevent hStart, CUevent hEnd) {
     if (!pMilliseconds) return CUDA_ERROR_INVALID_VALUE;
-    NVGPUCudaStreamEventReq req = {
+    nvgpu_cuda_stream_event_args a = {
         .event_id = (uint64_t)(uintptr_t)hStart,
         .event2_id = (uint64_t)(uintptr_t)hEnd,
     };
-    NVGPUCudaElapsedResp resp = { 0.0f };
-    uint32_t rlen = 0;
     EnterCriticalSection(&g_lock);
-    CUresult st = rpc_call_locked(NVGPU_COP_EVENT_ELAPSED, &req, sizeof(req), NULL, 0,
-                                  &resp, sizeof(resp), &rlen);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        (void)unix_call(NVGPU_CUDA_OP_EVENT_ELAPSED, &a);
+        st = a.cu_result;
+    }
     LeaveCriticalSection(&g_lock);
-    if (st == CUDA_SUCCESS) *pMilliseconds = resp.ms;
+    if (st == CUDA_SUCCESS) *pMilliseconds = a.elapsed_ms;
     return st;
 }
 
