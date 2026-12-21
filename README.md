@@ -17,6 +17,7 @@ This repository is part of a three-repo stack:
 | `sikarugir-rtx5070` | Non-destructive launcher targeting an existing Sikarugir `Steam.app` prefix without modifying the app bundle. Auto-starts/reuses `nvgpu-brokerd` and shuts it down cleanly via `SIGTERM`. |
 | `wine-rtx5070` | Minimal launcher for standalone Wine Staging (`prefix-rtx5070`). |
 | `nvcuda-shim/` | Wine 11 builtin PE `nvcuda.dll` (`nvcuda=b`) + macOS `x86_64` `nvcuda.so` Unix-callout library linking `libnvgpu_compute.dylib` over zero-copy `shm` + `/tmp/nvgpu_rtx5070.sock` (no TCP RPC). |
+| `scripts/build-arm64-wineserver.sh` | Builds a native `arm64` `wineserver` for Wine Staging 11.23 with `WINESERVER_X86_64_CLIENTS=1` (backs up the original binary as `wineserver.x86_64`). |
 | `tests/` | Windows x64 test binaries (`dx11_rtx5070_test.c`, `dx12_rtx5070_test.c`, `cuda_rtx5070_test.c`). |
 | `vk_x64_probe.c` | Minimal Rosetta 2 `x86_64` Vulkan physical device enumeration probe. |
 | `Makefile` | Top-level build delegating to `nvcuda-shim`, `tests`, and `vk_x64_probe`. |
@@ -108,7 +109,10 @@ python3 tests/run_dx.py dx11
 | `DXVK_NVAPI_GPU_ARCH` | `GB200` | Reported NVIDIA GPU architecture |
 | `DXVK_NVAPI_DRIVER_VERSION` | `57283` | Reported driver version string |
 | `NVK_EXPERIMENTAL` | `dlss,dlss_backwards_compat` | Experimental NVK feature flags |
-| `NVGPU_REMOTE_BAR1` | unset | Opt in with `1` only when needed. An auxiliary client crash can reset the GPU. |
+| `NVGPU_REMOTE_BAR1` | enabled (`1`) | Remote 176 MiB WC BAR1 pool is enabled by default; set `0` (or `NVGPU_NO_BAR1=1`) to disable. An auxiliary client crash can reset the shared GPU. |
+| `STEAM_ENABLE_GPU` | unset | Steam runs with `-cef-disable-gpu` by default to save ~128 MiB of Apple DART GART; set `1` to re-enable CEF GPU acceleration. |
+
+*(Note: `rtx5070-env.sh` appends `no_gpu_upload_heap` to `VKD3D_CONFIG` by default so small `GPU_UPLOAD_HEAP` support does not disable VKD3D-Proton `UPLOAD → BAR1` VRAM promotion.)*
 
 ## License
 
