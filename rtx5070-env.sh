@@ -41,6 +41,11 @@ export DXVK_NVAPI_DRIVER_VERSION="${DXVK_NVAPI_DRIVER_VERSION:-57283}"
 export NVK_EXPERIMENTAL="${NVK_EXPERIMENTAL:-dlss,dlss_backwards_compat}"
 export VKD3D_DEBUG="${VKD3D_DEBUG:-warn}"
 export DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-warn}"
+# Prevent UE5's small D3D12_HEAP_TYPE_GPU_UPLOAD allocation from disabling
+# VKD3D-Proton's automatic UPLOAD -> 176 MB WC BAR1 VRAM promotion (saves ~150 MB DART GART).
+if [[ ",${VKD3D_CONFIG:-}," != *",no_gpu_upload_heap,"* && ",${VKD3D_CONFIG:-}," != *",gpu_upload_heap,"* ]]; then
+    export VKD3D_CONFIG="${VKD3D_CONFIG:+${VKD3D_CONFIG},}no_gpu_upload_heap"
+fi
 
 export ROSETTA_ADVERTISE_AVX=1
 export WINEMSYNC="${WINEMSYNC:-1}"

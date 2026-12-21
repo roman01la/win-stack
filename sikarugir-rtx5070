@@ -19,6 +19,12 @@ export WINEARCH=win64
 export WINEESYNC=1
 export WINEMSYNC=1
 export WINEDEBUG="${WINEDEBUG:--all,err+vulkan,err+d3d}"
+STEAM_GPU_FLAGS=()
+if [[ "${STEAM_ENABLE_GPU:-0}" != "1" ]]; then
+    # Keep Steam's Chromium UI (steamwebhelper.exe) on CPU so it doesn't consume
+    # 128-160 MB of Apple Silicon's 1.9 GB DART GART aperture needed by DX12 games.
+    STEAM_GPU_FLAGS+=(-cef-disable-gpu)
+fi
 MODE="${1:---steam}"
 if [[ "$MODE" == "--steam-app" ]]; then
     if [[ $# -lt 2 ]]; then
@@ -28,11 +34,11 @@ if [[ "$MODE" == "--steam-app" ]]; then
     APPID="$2"
     shift 2
     echo "[sikarugir-rtx5070] Launching Steam appid $APPID on RTX 5070..."
-    set -- "$STEAM_EXE" -applaunch "$APPID" "$@"
+    set -- "$STEAM_EXE" -silent "${STEAM_GPU_FLAGS[@]}" -applaunch "$APPID" "$@"
 elif [[ "$MODE" == "--steam" ]]; then
     if [[ $# -gt 0 ]]; then shift; fi
     echo "[sikarugir-rtx5070] Launching Sikarugir Steam on RTX 5070..."
-    set -- "$STEAM_EXE" "$@"
+    set -- "$STEAM_EXE" "${STEAM_GPU_FLAGS[@]}" "$@"
 else
     echo "[sikarugir-rtx5070] Running $* in Sikarugir prefix on RTX 5070..."
 fi
