@@ -15,8 +15,11 @@ import time
 PING = struct.pack("<IIIi", 0x4E56424B, 25, 0, 0)
 # nvk_sd_hdr and NVK_SD_OP_PING from src/nouveau/vulkan/nvk_shader_offload.h
 SHADERD_PING = struct.pack("<IIIi", 0x4E565344, 1, 0, 0)
+# nvk_vkd_hdr and NVK_VKD_OP_PING from vk-arm64-thunk/vk_thunk_proto.h
+VKD_PING = struct.pack("<IIIi", 0x4E565644, 1, 0, 0)
 HALT = b"[gsp] GSP RISC-V halted cleanly (CPUCTL=0x00000410 MAILBOX0=0x80000000)"
 EXIT = b"[broker] Exited cleanly."
+VKD_EXIT = b"[nvk-vkd] Exited cleanly."
 interrupted = 0
 
 
@@ -49,7 +52,7 @@ def ready(path):
         return True
 
 
-def shaderd_ready(path):
+def _ping_daemon(path, ping_pkt, expected_magic, expected_op=1):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(1)
         try:
@@ -57,15 +60,15 @@ def shaderd_ready(path):
         except (FileNotFoundError, ConnectionRefusedError, OSError):
             return False
         try:
-            sock.sendall(SHADERD_PING)
+            sock.sendall(ping_pkt)
             reply = bytearray()
-            while len(reply) < len(SHADERD_PING):
-                part = sock.recv(len(SHADERD_PING) - len(reply))
+            while len(reply) < len(ping_pkt):
+                part = sock.recv(len(ping_pkt) - len(reply))
                 if not part:
                     return False
                 reply.extend(part)
             magic, op, plen, status = struct.unpack("<IIIi", reply)
-            if magic != 0x4E565344 or op != 1 or status != 0:
+            if magic != expected_magic or op != expected_op or status != 0:
                 return False
             rem = plen
             while rem > 0:
@@ -76,6 +79,14 @@ def shaderd_ready(path):
             return True
         except OSError:
             return False
+
+
+def shaderd_ready(path):
+    return _ping_daemon(path, SHADERD_PING, 0x4E565344, 1)
+
+
+def vkd_ready(path):
+    return _ping_daemon(path, VKD_PING, 0x4E565644, 1)
 
 
 @contextlib.contextmanager
@@ -144,7 +155,8 @@ def main(argv):
     if not Path(os.environ["VK_DRIVER_FILES"]).is_file():
         raise RuntimeError("NVK ICD manifest missing, check NVK_ICD")
     if "NVGPU_NO_BROKER" in os.environ:
-        raise RuntimeError("Wine requires the broker, unset NVGPU_NO_BROKER")
+        raise RuntimeError("Wine requires the broker, unset NVGPU_NO_BROKER (use NVGPU_DIRECT=1 with NVK_USE_ARM64_THUNK=1)")
+    direct_gpu = os.environ.get("NVGPU_DIRECT") == "1"
     renderer = renderer_overrides(Path(os.environ["DLL_ROOT"]),
                                   os.environ.get("RTX5070_D3D_MODE", "auto"))
     os.environ["WINEDLLOVERRIDES"] += ";" + renderer
@@ -155,12 +167,35 @@ def main(argv):
     leases = gate + ".clients"
     proc = None
     shaderd_proc = None
+    vkd_proc = None
     status = 1
+    vkd_bin = os.environ.get("VKD_BIN", "")
+    vkd_sock = os.environ.get("NVK_VKD_SOCK", "/tmp/nvk_vkd.sock")
+    vkd_log = os.environ.get("VKD_LOG", "/tmp/nvk_vkd.log")
+    use_vkd = (
+        os.environ.get("NVK_USE_ARM64_THUNK") == "1"
+        and bool(vkd_bin)
+        and os.access(vkd_bin, os.X_OK)
+    )
+    if direct_gpu and not use_vkd:
+        raise RuntimeError("NVGPU_DIRECT=1 under Wine requires NVK_USE_ARM64_THUNK=1 (nvk-vkd)")
+    if direct_gpu:
+        # Wine client processes talk to nvk-vkd over NVK_VKD_SOCK; never expose direct mode to Wine.
+        os.environ.pop("NVGPU_DIRECT", None)
+    vkd_mock_lib = Path(vkd_bin).parent / "libvulkan_mock_arm64.dylib" if vkd_bin else Path("/nonexistent")
+    use_vkd_dxil_only = (
+        not use_vkd
+        and bool(vkd_bin)
+        and os.access(vkd_bin, os.X_OK)
+        and (Path(os.environ["DLL_ROOT"]) / "x86_64-unix/vkd3d_arm64_bridge.so").is_file()
+        and vkd_mock_lib.is_file()
+    )
     shaderd_bin = os.environ.get("SHADERD_BIN", "")
     shaderd_sock = os.environ.get("NVK_SHADERD_SOCK", "/tmp/nvk_shaderd.sock")
     shaderd_log = os.environ.get("SHADERD_LOG", "/tmp/nvk_shaderd.log")
     use_shaderd = (
-        bool(shaderd_bin)
+        not use_vkd
+        and bool(shaderd_bin)
         and os.access(shaderd_bin, os.X_OK)
         and os.environ.get("NVK_NO_SHADER_OFFLOAD") != "1"
     )
@@ -170,7 +205,10 @@ def main(argv):
             with lock(gate, fcntl.LOCK_EX):
                 if interrupted:
                     return 128 + interrupted
-                if not ready(path):
+                if direct_gpu:
+                    if ready(path):
+                        raise RuntimeError(f"NVGPU_DIRECT=1 cannot start while broker is running on {path}")
+                elif not ready(path):
                     with lock(leases, fcntl.LOCK_EX | fcntl.LOCK_NB):
                         log = os.environ["BROKER_LOG"]
                         fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -186,6 +224,38 @@ def main(argv):
                             time.sleep(.1)
                         if proc.poll() is not None:
                             raise RuntimeError(f"broker exited during startup, see {log}")
+                if (use_vkd or use_vkd_dxil_only) and not vkd_ready(vkd_sock):
+                    vfd = os.open(vkd_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+                    vkd_env = dict(os.environ)
+                    if use_vkd_dxil_only:
+                        vkd_env["NVK_VKD_BACKEND_LIB"] = str(vkd_mock_lib)
+                        vkd_env.pop("NVGPU_DIRECT", None)
+                        vkd_env.pop("NVGPU_NO_BROKER", None)
+                    else:
+                        real_icd = os.environ.get("NVK_REAL_ICD", "")
+                        if real_icd:
+                            vkd_env["VK_DRIVER_FILES"] = real_icd
+                            vkd_env["VK_ICD_FILENAMES"] = real_icd
+                            vkd_env["NVK_REAL_ICD"] = real_icd
+                        if direct_gpu:
+                            vkd_env["NVGPU_DIRECT"] = "1"
+                            vkd_env["NVGPU_NO_BROKER"] = "1"
+                    vkd_env["NVK_NO_SHADER_OFFLOAD"] = "1"
+                    with os.fdopen(vfd, "wb") as stream:
+                        vkd_proc = subprocess.Popen(
+                            [vkd_bin, vkd_sock],
+                            env=vkd_env,
+                            stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
+                        )
+                    vdeadline = time.monotonic() + (40 if direct_gpu else 5)
+                    while not vkd_ready(vkd_sock):
+                        if interrupted:
+                            return 128 + interrupted
+                        if vkd_proc.poll() is not None or time.monotonic() >= vdeadline:
+                            raise RuntimeError(f"nvk-vkd startup failed, see {vkd_log}")
+                        time.sleep(.05)
+                    mode_tag = " (direct GPU mode)" if direct_gpu else (" (dxil-only)" if use_vkd_dxil_only else "")
+                    print(f"[RTX5070] Started nvk-vkd on {vkd_sock}{mode_tag}", flush=True)
                 if use_shaderd and not shaderd_ready(shaderd_sock):
                     sfd = os.open(shaderd_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
                     with os.fdopen(sfd, "wb") as stream:
@@ -203,14 +273,36 @@ def main(argv):
                     if shaderd_proc is not None:
                         print(f"[RTX5070] Started shaderd on {shaderd_sock}", flush=True)
                 session.enter_context(lock(leases, fcntl.LOCK_SH))
-            print(f"[RTX5070] {'Started' if proc else 'Reusing'} broker on {path}", flush=True)
+            if direct_gpu:
+                print(f"[RTX5070] {'Started' if vkd_proc else 'Reusing'} nvk-vkd (direct GPU) on {vkd_sock}", flush=True)
+            else:
+                print(f"[RTX5070] {'Started' if proc else 'Reusing'} broker on {path}", flush=True)
             if not interrupted:
                 status = run_wine(argv)
         finally:
             session.close()
-            if proc is not None or shaderd_proc is not None:
+            if proc is not None or shaderd_proc is not None or vkd_proc is not None:
                 # Block fresh joins while waiting for any other launchers to drain.
                 with lock(gate, fcntl.LOCK_EX), lock(leases, fcntl.LOCK_EX):
+                    if vkd_proc is not None:
+                        if vkd_proc.poll() is None:
+                            vkd_proc.terminate()
+                        try:
+                            vrc = vkd_proc.wait(timeout=40 if direct_gpu else 10)
+                        except subprocess.TimeoutExpired:
+                            if not direct_gpu and proc is not None and proc.poll() is None:
+                                # Terminate broker first so client socket SHUT_RDWR unblocks any remote wait in nvk-vkd.
+                                proc.terminate()
+                                vrc = vkd_proc.wait(timeout=10)
+                            else:
+                                raise
+                        if direct_gpu:
+                            with open(vkd_log, "rb") as stream:
+                                stream.seek(max(0, os.fstat(stream.fileno()).st_size - 65536))
+                                vtail = stream.read()
+                            if vrc or HALT not in vtail or VKD_EXIT not in vtail.split(HALT)[-1]:
+                                raise RuntimeError(f"nvk-vkd direct shutdown unconfirmed (exit {vrc}), see {vkd_log}")
+                            print("[RTX5070] GSP halt and nvk-vkd direct exit confirmed", flush=True)
                     if shaderd_proc is not None:
                         if shaderd_proc.poll() is None:
                             shaderd_proc.terminate()

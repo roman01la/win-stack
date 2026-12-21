@@ -20,6 +20,9 @@
 # Runtime caches & generated test artifacts
 /dxvk-cache/
 /vkd3d-cache/
+/vk-arm64-thunk/build/
+/vkd3d-arm64-offload/build/
+**/__pycache__/
 *.cache
 *.cache.write
 *.bmp

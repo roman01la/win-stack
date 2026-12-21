@@ -8,7 +8,28 @@ BROKER_LOG="${BROKER_LOG:-/tmp/nvgpu_broker_sikarugir.log}"
 SHADERD_BIN="${SHADERD_BIN:-$MESA_ROOT/build-macos/src/nouveau/vulkan/nvk-shaderd}"
 export NVK_SHADERD_SOCK="${NVK_SHADERD_SOCK:-/tmp/nvk_shaderd.sock}"
 SHADERD_LOG="${SHADERD_LOG:-/tmp/nvk_shaderd.log}"
-NVK_ICD="${NVK_ICD:-$MESA_ROOT/build-macos/src/nouveau/vulkan/nouveau_devenv_icd.aarch64.json}"
+_USER_NVK_ICD="${NVK_ICD:-}"
+NVK_REAL_ICD="${NVK_REAL_ICD:-$MESA_ROOT/build-macos/src/nouveau/vulkan/nouveau_devenv_icd.aarch64.json}"
+VKD_BIN="${VKD_BIN:-$WIN_STACK/vk-arm64-thunk/build/nvk-vkd}"
+export NVK_VKD_SOCK="${NVK_VKD_SOCK:-/tmp/nvk_vkd.sock}"
+VKD_LOG="${VKD_LOG:-/tmp/nvk_vkd.log}"
+THUNK_ICD="${THUNK_ICD:-$WIN_STACK/vk-arm64-thunk/build/nouveau_thunk_icd.x86_64.json}"
+# Default to in-process NVK + multi-core arm64 nvk-shaderd + parallel DXIL-only
+# vkd3d-arm64-offload (faster on macOS 15.6: 36.14 FPS / 98% GPU vs 29.41 FPS /
+# 78.7% GPU for the cross-process thunk). Opt into NVK_USE_ARM64_THUNK=1 explicitly
+# or automatically when NVGPU_DIRECT=1 is requested.
+if [[ -z "${NVK_USE_ARM64_THUNK+x}" ]]; then
+    if [[ "${NVGPU_DIRECT:-0}" == "1" && -z "$_USER_NVK_ICD" && -x "$VKD_BIN" && -f "$THUNK_ICD" ]]; then
+        NVK_USE_ARM64_THUNK=1
+    else
+        NVK_USE_ARM64_THUNK=0
+    fi
+fi
+if [[ "$NVK_USE_ARM64_THUNK" == "1" ]]; then
+    NVK_ICD="${_USER_NVK_ICD:-$THUNK_ICD}"
+else
+    NVK_ICD="${_USER_NVK_ICD:-$NVK_REAL_ICD}"
+fi
 DLL_ROOT="${DLL_ROOT:-$WIN_STACK/sikarugir-rtx5070-dlls}"
 
 export WINEDLLPATH_DXVK="$DLL_ROOT"
@@ -19,6 +40,9 @@ export WINEPATH="${WINEPATH:+${WINEPATH};}${WIN_DLL_X64}"
 # The supervisor selects the renderer load order from the installed PE files.
 export DLL_ROOT
 NV_OVERRIDES="nvapi,nvapi64,nvofapi64=n;nvcuda=b"
+if [[ -f "$DLL_ROOT/x86_64-windows/vkd3d_arm64_bridge.dll" ]]; then
+    NV_OVERRIDES="${NV_OVERRIDES};vkd3d_arm64_bridge=b"
+fi
 if [[ -f "$DLL_ROOT/x86_64-windows/nvngx.dll" || -f "$DLL_ROOT/x86_64-windows/_nvngx.dll" ]]; then
     NV_OVERRIDES="${NV_OVERRIDES};nvngx,_nvngx=n"
 fi
@@ -50,5 +74,6 @@ fi
 export ROSETTA_ADVERTISE_AVX=1
 export WINEMSYNC="${WINEMSYNC:-1}"
 
-export BROKER_BIN BROKER_LOG SHADERD_BIN SHADERD_LOG WINESERVER_BIN
+export NVGPU_DIRECT="${NVGPU_DIRECT:-0}"
+export BROKER_BIN BROKER_LOG SHADERD_BIN SHADERD_LOG NVK_USE_ARM64_THUNK NVK_REAL_ICD VKD_BIN VKD_LOG WINESERVER_BIN
 exec python3 "$WIN_STACK/rtx5070_session.py" "$WINE_BIN" "$@"

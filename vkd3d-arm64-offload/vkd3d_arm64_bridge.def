@@ -1,0 +1,4 @@
+EXPORTS
+    vkd3d_arm64_bridge_call
+    vkd3d_arm64_bridge_free
+    vkd3d_arm64_bridge_hit_count

@@ -1,0 +1,38 @@
+#ifndef VK_THUNK_METAL_H
+#define VK_THUNK_METAL_H 1
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <vulkan/vulkan_core.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct nvk_thunk_metal_ctx;
+
+void nvk_thunk_metal_layer_size(const void *ca_metal_layer, uint32_t *w, uint32_t *h);
+VkResult nvk_thunk_metal_layer_configure(const void *ca_metal_layer,
+                                         uint32_t width, uint32_t height,
+                                         uint32_t image_count,
+                                         VkFormat format,
+                                         VkColorSpaceKHR color_space,
+                                         bool opaque, bool immediate);
+void nvk_thunk_metal_set_hdr_metadata(const void *ca_metal_layer,
+                                      const VkHdrMetadataEXT *meta);
+
+struct nvk_thunk_metal_ctx *nvk_thunk_metal_ctx_create(const void *ca_metal_layer);
+void nvk_thunk_metal_ctx_destroy(struct nvk_thunk_metal_ctx *ctx);
+void *nvk_thunk_metal_create_buffer(struct nvk_thunk_metal_ctx *ctx,
+                                    void *cpu_ptr, uint32_t height, uint32_t row_pitch);
+void nvk_thunk_metal_destroy_buffer(void *mtl_buf);
+void nvk_thunk_metal_blit_and_present(struct nvk_thunk_metal_ctx *ctx,
+                                      void *cpu_ptr, void *cached_mtl_buf,
+                                      uint32_t width, uint32_t height,
+                                      uint32_t row_pitch);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* VK_THUNK_METAL_H */

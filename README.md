@@ -17,6 +17,8 @@ This repository is part of a three-repo stack:
 | `sikarugir-rtx5070` | Non-destructive launcher targeting an existing Sikarugir `Steam.app` prefix without modifying the app bundle. Auto-starts/reuses `nvgpu-brokerd` and shuts it down cleanly via `SIGTERM`. |
 | `wine-rtx5070` | Minimal launcher for standalone Wine Staging (`prefix-rtx5070`). |
 | `nvcuda-shim/` | Wine 11 builtin PE `nvcuda.dll` (`nvcuda=b`) + macOS `x86_64` `nvcuda.so` Unix-callout library linking `libnvgpu_compute.dylib` over zero-copy `shm` + `/tmp/nvgpu_rtx5070.sock` (no TCP RPC). |
+| `vk-arm64-thunk/` | Native `arm64` Vulkan host daemon (`nvk-vkd`) + thin `x86_64` ICD shim (`libvulkan_nouveau_thunk.dylib`) forwarding Vulkan calls over lock-free `MAP_SHARED` POSIX `shm` SPSC rings + zero-copy `CAMetalLayer` WSI + local descriptor packing. |
+| `vkd3d-arm64-offload/` | Native `arm64` `vkd3d-shader`/`dxil-spirv` compiler dylib (`libvkd3d_shader_arm64.dylib`) + Wine 11 builtin `vkd3d_arm64_bridge.dll`/`.so` + VKD3D-Proton 3.2 cross-build script moving DXBC/DXIL→SPIR-V compilation off Rosetta 2. |
 | `scripts/build-arm64-wineserver.sh` | Builds a native `arm64` `wineserver` for Wine Staging 11.23 with `WINESERVER_X86_64_CLIENTS=1` (backs up the original binary as `wineserver.x86_64`). |
 | `tests/` | Windows x64 test binaries (`dx11_rtx5070_test.c`, `dx12_rtx5070_test.c`, `cuda_rtx5070_test.c`). |
 | `vk_x64_probe.c` | Minimal Rosetta 2 `x86_64` Vulkan physical device enumeration probe. |
@@ -103,7 +105,10 @@ python3 tests/run_dx.py dx11
 | `NVGPU_ROOT` | `../nvgpu-apple-kext` | Path to `nvgpu-apple-kext` checkout |
 | `MESA_ROOT` | `../mesa-nvk-macos` | Path to `mesa-nvk-macos` checkout |
 | `BROKER_BIN` | `$NVGPU_ROOT/compute/build/nvgpu-brokerd` | Path to `nvgpu-brokerd` binary |
-| `NVK_ICD` | `$MESA_ROOT/build-macos/src/nouveau/vulkan/nouveau_devenv_icd.aarch64.json` | Vulkan ICD manifest path |
+| `NVK_ICD` | `$THUNK_ICD` (when thunk enabled) else `$NVK_REAL_ICD` | Vulkan ICD manifest path (explicit override disables auto-thunk) |
+| `NVK_USE_ARM64_THUNK` | auto (`1` when `nvk-vkd` & thunk ICD exist) | Route Vulkan + VKD3D-Proton shader compilation through native `arm64` `nvk-vkd`; set `0` to revert to direct `nouveau_devenv_icd.aarch64.json` + `nvk-shaderd` |
+| `NVGPU_DIRECT` | `0` | Opt-in in-process direct GPU mode: when `1` with `NVK_USE_ARM64_THUNK=1`, `nvk-vkd` boots and owns GSP-RM directly without spawning `nvgpu-brokerd` (incompatible with concurrent `nvcuda.so` broker clients) |
+| `NVK_NO_VKD3D_OFFLOAD` | unset | Set `1` to disable VKD3D-Proton DXBC/DXIL offload to `nvk-vkd` and compile locally in `x86_64` |
 | `DLL_ROOT` | `./sikarugir-rtx5070-dlls` | Root directory for Windows override DLLs |
 | `DXVK_NVAPI_ALLOW_OTHER_DRIVERS` | `1` | Allow DXVK-NVAPI on NVK |
 | `DXVK_NVAPI_GPU_ARCH` | `GB200` | Reported NVIDIA GPU architecture |
