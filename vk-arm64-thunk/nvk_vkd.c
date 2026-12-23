@@ -168,6 +168,8 @@ static char *parse_icd_lib_path(const char *json_path) {
 static bool load_backend(void) {
    /* Never recurse back into shader offload or thunk ICD! */
    setenv("NVK_NO_SHADER_OFFLOAD", "1", 1);
+   /* Request POSIX shm_fd backing for cross-process VRAM_SHADOW mappings. */
+   setenv("NVK_SHADOW_EXPORT_SHM", "1", 1);
 
    char exe_buf[PATH_MAX];
    char exe_real[PATH_MAX];
@@ -1117,6 +1119,13 @@ static void handle_wsi_create(struct vkd_client *c, int reply_fd, const uint8_t 
       ds->procs.vkAllocateCommandBuffers(ds->dev, &cbai, sc->cmd_bufs);
    }
 
+   VkMemoryPropertyFlags staging_req = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+   VkPhysicalDeviceMemoryProperties mp;
+   memset(&mp, 0, sizeof(mp));
+   if (ds->client->inst_procs.vkGetPhysicalDeviceMemoryProperties)
+      ds->client->inst_procs.vkGetPhysicalDeviceMemoryProperties(ds->pd, &mp);
    for (uint32_t i = 0; i < n; i++) {
       VkFormat view_fmts[2] = { (VkFormat)wr->format, (VkFormat)wr->format };
       uint32_t vfmt_cnt = 0;
@@ -1174,10 +1183,15 @@ static void handle_wsi_create(struct vkd_client *c, int reply_fd, const uint8_t 
       if (sc->staging_bufs[i] && ds->procs.vkGetBufferMemoryRequirements && ds->procs.vkAllocateMemory && ds->procs.vkBindBufferMemory) {
          VkMemoryRequirements mr; memset(&mr, 0, sizeof(mr));
          ds->procs.vkGetBufferMemoryRequirements(ds->dev, sc->staging_bufs[i], &mr);
+         uint32_t staging_mt = find_mem_type(ds, mr.memoryTypeBits, staging_req);
+         if ((mp.memoryTypes[staging_mt].propertyFlags & staging_req) != staging_req)
+            staging_mt = find_mem_type(ds, mr.memoryTypeBits,
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
          VkMemoryAllocateInfo mai = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
             .allocationSize = mr.size > staging_sz ? mr.size : staging_sz,
-            .memoryTypeIndex = find_mem_type(ds, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+            .memoryTypeIndex = staging_mt,
          };
          ds->procs.vkAllocateMemory(ds->dev, &mai, NULL, &sc->staging_mems[i]);
          if (sc->staging_mems[i]) ds->procs.vkBindBufferMemory(ds->dev, sc->staging_bufs[i], sc->staging_mems[i], 0);

@@ -13,6 +13,7 @@
 #include "vk_thunk_proto.h"
 #include "vk_thunk_ring.h"
 #include "vk_thunk_metal.h"
+#include "vk_bar1_align_emu.h"
 #include "gen_vk_thunk_ops.h"
 static size_t thunk_lookup_dut_size(VkDescriptorUpdateTemplate dut);
 static void thunk_sanitize_features2(VkPhysicalDeviceFeatures2 *f2);
@@ -207,7 +208,7 @@ struct thunk_device {
    bool                               bar1_tried;
    bool                               bar1_mapped;
    void                              *bar1_lib;
-   uint8_t                            bar1_client_buf[256];
+   _Alignas(16) uint8_t               bar1_client_buf[1024];
    uint8_t                           *bar1_cpu;
    size_t                             bar1_size;
 
@@ -420,6 +421,59 @@ static mach_port_t          g_shd_port = MACH_PORT_NULL;
 static mach_port_t          g_shd_prev_port = MACH_PORT_NULL;
 static exception_behavior_t g_shd_prev_beh = 0;
 
+struct thunk_bar1_range {
+   uintptr_t base;
+   uintptr_t end;
+};
+static struct thunk_bar1_range *g_bar1_ranges = NULL;
+static size_t g_bar1_range_cnt = 0;
+static size_t g_bar1_range_cap = 0;
+static bool g_bar1_emu_logged_first = false;
+
+static void th_bar1_register_range(uintptr_t base, size_t len) {
+   if (!base || len == 0) return;
+   pthread_rwlock_wrlock(&g_shd_lock);
+   if (g_bar1_range_cnt == g_bar1_range_cap) {
+      size_t ncap = g_bar1_range_cap ? g_bar1_range_cap * 2 : 64;
+      struct thunk_bar1_range *np = (struct thunk_bar1_range *)realloc(g_bar1_ranges, ncap * sizeof(*np));
+      if (np) { g_bar1_ranges = np; g_bar1_range_cap = ncap; }
+   }
+   if (g_bar1_range_cnt < g_bar1_range_cap) {
+      g_bar1_ranges[g_bar1_range_cnt].base = base;
+      g_bar1_ranges[g_bar1_range_cnt].end  = base + len;
+      g_bar1_range_cnt++;
+   }
+   pthread_rwlock_unlock(&g_shd_lock);
+}
+
+static void th_bar1_unregister_range(uintptr_t base, size_t len) {
+   if (!base || len == 0) return;
+   uintptr_t end = base + len;
+   pthread_rwlock_wrlock(&g_shd_lock);
+   for (size_t i = 0; i < g_bar1_range_cnt; i++) {
+      if (g_bar1_ranges[i].base == base && g_bar1_ranges[i].end == end) {
+         g_bar1_ranges[i] = g_bar1_ranges[--g_bar1_range_cnt];
+         break;
+      }
+   }
+   pthread_rwlock_unlock(&g_shd_lock);
+}
+
+static bool th_bar1_find_range(uintptr_t addr, uintptr_t *out_base, uintptr_t *out_end) {
+   bool found = false;
+   pthread_rwlock_rdlock(&g_shd_lock);
+   for (size_t i = 0; i < g_bar1_range_cnt; i++) {
+      if (addr >= g_bar1_ranges[i].base && addr < g_bar1_ranges[i].end) {
+         *out_base = g_bar1_ranges[i].base;
+         *out_end  = g_bar1_ranges[i].end;
+         found = true;
+         break;
+      }
+   }
+   pthread_rwlock_unlock(&g_shd_lock);
+   return found;
+}
+
 static kern_return_t th_shd_forward(const th_exc_raise64_t *orig) {
    if (g_shd_prev_port == MACH_PORT_NULL)
       return KERN_FAILURE;
@@ -524,8 +578,21 @@ static void *th_shd_exc_thread(void *arg) {
       kern_return_t rc = KERN_FAILURE;
       if (in.msg.exception == EXC_BAD_ACCESS && in.msg.codeCnt >= 2) {
          uint64_t faddr = (uint64_t)in.msg.code[1];
-         if (th_shd_handle_write_fault(faddr))
+         if (th_shd_handle_write_fault(faddr)) {
             rc = KERN_SUCCESS;
+         } else {
+            uintptr_t b_base = 0, b_end = 0;
+            if (th_bar1_find_range((uintptr_t)faddr, &b_base, &b_end) &&
+                bar1_emu_handle_fault(in.msg.thread.name, (uintptr_t)faddr, b_base, b_end)) {
+               if (!__atomic_exchange_n(&g_bar1_emu_logged_first, true, __ATOMIC_RELAXED)) {
+                  fprintf(stderr, "[bar1-emu] Emulated unaligned BAR1 access at 0x%llx (range 0x%llx..0x%llx, code=0x%llx)\n",
+                          (unsigned long long)faddr, (unsigned long long)b_base,
+                          (unsigned long long)b_end, (unsigned long long)in.msg.code[0]);
+               }
+               bar1_emu_maybe_log_periodic("thunk");
+               rc = KERN_SUCCESS;
+            }
+         }
       }
       if (rc != KERN_SUCCESS)
          rc = th_shd_forward(&in.msg);
@@ -1304,6 +1371,10 @@ static VKAPI_ATTR void VKAPI_CALL thunk_vkDestroyDevice(
       }
    }
    if (dev->bar1_mapped && dev->bar1_lib) {
+      uint64_t ecnt = bar1_emu_get_count();
+      if (ecnt > 0)
+         fprintf(stderr, "[bar1-emu] total emulated unaligned BAR1 ops: %llu\n", (unsigned long long)ecnt);
+      th_bar1_unregister_range((uintptr_t)dev->bar1_cpu, dev->bar1_size);
       typedef void (*pfn_unmap)(void *, uint32_t);
       typedef void (*pfn_close)(void *);
       pfn_unmap u = (pfn_unmap)dlsym(dev->bar1_lib, "nvgpu_unmap_bar");
@@ -1550,9 +1621,11 @@ static void thunk_forget_memory_rec(struct thunk_device *dev, uint64_t mh) {
          pthread_rwlock_unlock(&g_shd_lock);
       }
       if (found->active_map) {
+         if (found->info.kind == NVK_THUNK_MEM_BAR1)
+            th_bar1_unregister_range((uintptr_t)found->active_map, (size_t)found->active_map_size);
          if (found->active_is_placed)
             mmap(found->active_map, (size_t)found->active_map_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-         else if (found->info.kind != NVK_THUNK_MEM_BAR1)
+         else
             munmap(found->active_map, (size_t)found->active_map_size);
       }
       if (found->shadow_base) munmap(found->shadow_base, (size_t)found->info.shadow_shm_total_B);
@@ -1594,6 +1667,8 @@ static bool thunk_ensure_bar1(struct thunk_device *dev) {
          dev->bar1_cpu = (uint8_t *)ptr;
          dev->bar1_size = sz;
          dev->bar1_mapped = true;
+         pthread_once(&g_shd_once, th_shd_init_once);
+         th_bar1_register_range((uintptr_t)ptr, sz);
          return true;
       }
       if (fn_close) fn_close(dev->bar1_client_buf);
@@ -1683,12 +1758,6 @@ static VkResult thunk_map_memory_impl(struct thunk_device *dev, VkDeviceMemory m
       return VK_ERROR_MEMORY_MAP_FAILED;
    }
 
-   if (m->info.kind == NVK_THUNK_MEM_BAR1 && !placed_addr) {
-      *ppData = src_base + offset;
-      pthread_mutex_unlock(&dev->mem_lock);
-      return VK_SUCCESS;
-   }
-
    mach_vm_address_t dst = placed_addr ? (mach_vm_address_t)(uintptr_t)placed_addr : 0;
    int flags = placed_addr ? (VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE) : VM_FLAGS_ANYWHERE;
    vm_prot_t cur = VM_PROT_NONE, max = VM_PROT_NONE;
@@ -1703,6 +1772,9 @@ static VkResult thunk_map_memory_impl(struct thunk_device *dev, VkDeviceMemory m
    void *alias = (void *)(uintptr_t)dst;
    if (m->info.kind == NVK_THUNK_MEM_VRAM_SHADOW && g_shd_ready) {
       mprotect(alias, (size_t)m->info.size_B, PROT_READ);
+   } else if (m->info.kind == NVK_THUNK_MEM_BAR1) {
+      pthread_once(&g_shd_once, th_shd_init_once);
+      th_bar1_register_range((uintptr_t)alias, (size_t)m->info.size_B);
    }
    m->active_map = alias;
    m->active_map_size = m->info.size_B;
@@ -1741,9 +1813,11 @@ static void thunk_unmap_memory_impl(struct thunk_device *dev, VkDeviceMemory mem
    pthread_mutex_lock(&dev->mem_lock);
    struct thunk_mem_rec *m = mem_find(dev, (uint64_t)memory);
    if (m && m->active_map) {
+      if (m->info.kind == NVK_THUNK_MEM_BAR1)
+         th_bar1_unregister_range((uintptr_t)m->active_map, (size_t)m->active_map_size);
       if (reserve || m->active_is_placed)
          mmap(m->active_map, (size_t)m->active_map_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-      else if (m->info.kind != NVK_THUNK_MEM_BAR1)
+      else
          munmap(m->active_map, (size_t)m->active_map_size);
       m->active_map = NULL;
       m->active_map_size = 0;
@@ -1769,6 +1843,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkUnmapMemory2(
 static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkQueueSubmit(
    VkQueue queue, uint32_t submitCount, const VkSubmitInfo *pSubmits, VkFence fence) {
    struct thunk_queue *q = (struct thunk_queue *)queue;
+   if (q->dev->bar1_mapped) __sync_synchronize();
    thunk_drain_ctrl_ring(q->dev);
    th_shd_rearm_all();
    uint32_t slot_mask = 0;
@@ -1815,6 +1890,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkQueueSubmit(
 static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkQueueSubmit2(
    VkQueue queue, uint32_t submitCount, const VkSubmitInfo2 *pSubmits, VkFence fence) {
    struct thunk_queue *q = (struct thunk_queue *)queue;
+   if (q->dev->bar1_mapped) __sync_synchronize();
    thunk_drain_ctrl_ring(q->dev);
    th_shd_rearm_all();
    uint32_t slot_mask = 0;
