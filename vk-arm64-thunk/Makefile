@@ -8,7 +8,7 @@ VK_LOADER_LIB := $(abspath ../Vulkan-Loader/build-universal/loader)
 BUILD    := build
 GEN      := $(BUILD)/gen
 
-COMMON_FLAGS := -mmacosx-version-min=15.0 -isysroot $(SDK) -DVK_ENABLE_BETA_EXTENSIONS -I. -I$(GEN) -I$(VK_INC) -Wall -Wno-unused-parameter -Wno-unused-function -Wno-deprecated-declarations -Wno-missing-field-initializers
+COMMON_FLAGS := -mmacosx-version-min=15.0 -isysroot $(SDK) -DVK_ENABLE_BETA_EXTENSIONS -I. -I$(GEN) -I$(VK_INC) -I$(MESA_DIR)/src/vulkan/wsi -Wall -Wno-unused-parameter -Wno-unused-function -Wno-deprecated-declarations -Wno-missing-field-initializers
 
 .PHONY: all gen check clean
 

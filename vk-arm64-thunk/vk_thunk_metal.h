@@ -30,6 +30,11 @@ void nvk_thunk_metal_blit_and_present(struct nvk_thunk_metal_ctx *ctx,
                                       void *cpu_ptr, void *cached_mtl_buf,
                                       uint32_t width, uint32_t height,
                                       uint32_t row_pitch);
+void nvk_thunk_metal_blit_and_present_ex(struct nvk_thunk_metal_ctx *ctx,
+                                         void *cpu_ptr, void *cached_mtl_buf,
+                                         uint32_t width, uint32_t height,
+                                         uint32_t row_pitch,
+                                         bool packed_422, bool is_srgb);
 
 #ifdef __cplusplus
 }

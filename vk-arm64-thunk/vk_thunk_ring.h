@@ -158,6 +158,72 @@ static inline bool nvk_vkd_ring_write(struct nvk_vkd_ring_view v,
    return true;
 }
 
+/* Producer: atomically commit a contiguous pre-encoded batch of ring records.
+ * Caller ensures batch_len is 8-byte aligned and last_rec_off points to the
+ * final record header inside batch_data so tiny tail padding can be absorbed. */
+static inline bool nvk_vkd_ring_write_batch(struct nvk_vkd_ring_view v,
+                                            const uint8_t *batch_data,
+                                            uint32_t batch_len,
+                                            uint32_t last_rec_off) {
+   if (!v.hdr || !batch_data || batch_len == 0U ||
+       (batch_len & 7U) != 0U || batch_len > NVK_VKD_RING_MAX_REC ||
+       last_rec_off + sizeof(struct nvk_vkd_ring_rec) > batch_len)
+      return false;
+
+   const uint32_t data_size = NVK_VKD_RING_DATA_SIZE;
+   const uint32_t mask = v.mask;
+   uint32_t wp = __atomic_load_n(&v.hdr->write_pos, __ATOMIC_ACQUIRE);
+   uint32_t off = wp & mask;
+   uint32_t tail_room = data_size - off;
+   uint32_t pad_bytes = (tail_room < batch_len) ? tail_room : 0U;
+   uint32_t post_tail = (pad_bytes > 0U) ? data_size : tail_room;
+   uint32_t rem = post_tail - batch_len;
+   uint32_t absorb = (rem > 0U && rem < sizeof(struct nvk_vkd_ring_rec)) ? rem : 0U;
+   const uint32_t need = pad_bytes + batch_len + absorb;
+
+   uint32_t spins = 0;
+   for (;;) {
+      if (__atomic_load_n(&v.hdr->closed, __ATOMIC_ACQUIRE))
+         return false;
+      uint32_t rp = __atomic_load_n(&v.hdr->read_pos, __ATOMIC_ACQUIRE);
+      if (data_size - (wp - rp) >= need)
+         break;
+      if (spins < 512) {
+         nvk_vkd_cpu_pause();
+         spins++;
+      } else {
+         __atomic_store_n(&v.hdr->prod_waiting, 1U, __ATOMIC_SEQ_CST);
+         rp = __atomic_load_n(&v.hdr->read_pos, __ATOMIC_SEQ_CST);
+         if (data_size - (wp - rp) < need &&
+             !__atomic_load_n(&v.hdr->closed, __ATOMIC_ACQUIRE)) {
+            os_sync_wait_on_address_with_timeout(
+               &v.hdr->read_pos, rp, sizeof(uint32_t),
+               OS_SYNC_WAIT_ON_ADDRESS_SHARED,
+               OS_CLOCK_MACH_ABSOLUTE_TIME, 1000000ULL);
+         }
+         __atomic_store_n(&v.hdr->prod_waiting, 0U, __ATOMIC_RELAXED);
+      }
+   }
+
+   if (pad_bytes > 0U) {
+      struct nvk_vkd_ring_rec *wrap = (struct nvk_vkd_ring_rec *)(v.data + off);
+      wrap->opcode = NVK_VKD_REC_WRAP;
+      wrap->payload_len = 0U;
+      wrap->rec_size = pad_bytes;
+      wrap->_pad = 0U;
+      wp += pad_bytes;
+      off = 0U;
+   }
+
+   memcpy(v.data + off, batch_data, batch_len);
+   if (absorb > 0U) {
+      struct nvk_vkd_ring_rec *last = (struct nvk_vkd_ring_rec *)(v.data + off + last_rec_off);
+      last->rec_size += absorb;
+   }
+   nvk_vkd_ring_commit(v, wp + batch_len + absorb);
+   return true;
+}
+
 static inline bool nvk_vkd_ring_wait_empty(struct nvk_vkd_ring_view v) {
    if (!v.hdr)
       return false;

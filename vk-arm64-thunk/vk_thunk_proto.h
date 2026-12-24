@@ -32,12 +32,23 @@
 #define NVK_VKD_RING_DATA_SIZE   (4U * 1024U * 1024U)
 #define NVK_VKD_RING_SLOT_SIZE   (NVK_VKD_RING_HDR_SIZE + NVK_VKD_RING_DATA_SIZE)
 #define NVK_VKD_RING_SLAB_SIZE   ((uint64_t)NVK_VKD_TOTAL_RING_SLOTS * NVK_VKD_RING_SLOT_SIZE)
+#define NVK_VKD_PROMO_MAGIC      0x4E565052U /* "NVPR" */
+#define NVK_VKD_PROMO_MAX_SLOTS  63U
+#define NVK_VKD_PROMO_SHM_SIZE   (256U * 1024U)
+#define NVK_VKD_RING_TOTAL_SHM_SIZE (NVK_VKD_RING_SLAB_SIZE + NVK_VKD_PROMO_SHM_SIZE)
 #define NVK_VKD_RING_MAGIC       0x4E565247U /* "NVRG" */
 #define NVK_VKD_RING_MAX_REC     (NVK_VKD_RING_DATA_SIZE / 2U)
 
 /* Ring record special ops */
 #define NVK_VKD_REC_WRAP         0U
 #define NVK_VKD_REC_SYNC_MARKER  0xFFFFFFFFU
+#define NVK_VKD_REC_HINT_BDA_VA  0xFFFF003DU
+
+struct nvk_vkd_bda_hint_rec {
+   uint64_t va;
+   uint32_t weight;
+   uint32_t _pad;
+};
 
 /* AF_UNIX Control RPC opcodes */
 enum nvk_vkd_op {
@@ -172,6 +183,30 @@ struct nvk_thunk_shadow_ext_meta {
 };
 #define NVK_THUNK_SHADOW_META_MAGIC 0x4E565348U
 
+/* Shared cross-process promotion table (appended at offset NVK_VKD_RING_SLAB_SIZE).
+ * Mirrors nvk_macos_host_bridge.c struct nvk_bridge_promo_table. */
+struct nvk_vkd_promo_slot {
+   uint32_t state; /* 0 = empty, 1 = promoted, 2 = demoted */
+   uint32_t flags;
+   uint64_t mem_handle;
+   uint64_t va_addr;
+   uint64_t size_B;
+   struct nvk_thunk_shadow_ext_meta ext;
+   uint64_t dirty_bits_storage[64];
+   uint8_t  _pad[4096 - 32 - 16 - 512];
+};
+
+struct nvk_vkd_promo_table {
+   uint32_t magic;
+   uint32_t epoch;
+   uint32_t slot_count;
+   uint32_t _pad_hdr[1021];
+   struct nvk_vkd_promo_slot slots[NVK_VKD_PROMO_MAX_SLOTS];
+};
+
+_Static_assert(sizeof(struct nvk_vkd_promo_slot) == 4096, "promo slot size");
+_Static_assert(sizeof(struct nvk_vkd_promo_table) == NVK_VKD_PROMO_SHM_SIZE, "promo table size");
+
 struct nvk_thunk_iview_bridge_req {
    uint64_t device;
    uint64_t view;
@@ -226,6 +261,9 @@ struct nvk_vkd_wsi_create_req {
    uint32_t swapchain_flags; /* VkSwapchainCreateFlagsKHR */
 };
 
+#define NVK_VKD_WSI_FLAG_PACK_422 (1U << 0)
+#define NVK_VKD_WSI_FLAG_SRGB     (1U << 1)
+
 struct nvk_vkd_wsi_create_resp {
    int32_t  vk_result;
    uint32_t image_count;
@@ -237,6 +275,8 @@ struct nvk_vkd_wsi_create_resp {
    uint64_t staging_bufs[NVK_VKD_WSI_MAX_IMAGES];
    uint64_t staging_mems[NVK_VKD_WSI_MAX_IMAGES];
    uint64_t staging_size;
+   uint32_t wsi_flags;
+   uint32_t _wsi_pad;
 };
 
 struct nvk_vkd_wsi_acquire_req {

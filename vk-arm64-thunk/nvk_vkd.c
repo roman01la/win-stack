@@ -12,6 +12,7 @@
 
 #include "vk_thunk_proto.h"
 #include "vk_thunk_ring.h"
+#include "wsi_pack_ycocg422_spv.h"
 #include "gen_vk_thunk_ops.h"
 #include "gen_vk_thunk_structs.h"
 #include "gen_vk_thunk_procs.h"
@@ -47,6 +48,8 @@ typedef int (*pfn_nvk_bridge_query_iview)(VkDevice, VkImageView, struct nvk_thun
 typedef int (*pfn_nvk_bridge_query_sampler)(VkDevice, VkSampler, struct nvk_thunk_sampler_bridge_info *);
 typedef int (*pfn_nvk_bridge_query_sem)(VkDevice, VkSemaphore, uint32_t *);
 typedef int (*pfn_nvk_bridge_dup_sem_pool)(VkDevice, uint64_t *);
+typedef int (*pfn_nvk_bridge_register_promo_table)(VkDevice, void *, uint32_t);
+typedef void (*pfn_nvk_bridge_record_bda_hint)(VkDevice, uint64_t, uint32_t);
 
 typedef int (*pfn_vkd3d_compile_host)(const uint8_t *, uint32_t, uint8_t **, uint32_t *);
 
@@ -65,6 +68,8 @@ struct vkd_backend {
    pfn_nvk_bridge_query_sampler b_query_sampler;
    pfn_nvk_bridge_query_sem     b_query_sem;
    pfn_nvk_bridge_dup_sem_pool  b_dup_sem_pool;
+   pfn_nvk_bridge_register_promo_table b_reg_promo;
+   pfn_nvk_bridge_record_bda_hint      b_bda_hint;
 
    void                        *vkd3d_lib;
    pfn_vkd3d_compile_host       vkd3d_compile_dxil;
@@ -218,6 +223,8 @@ static bool load_backend(void) {
    g_be.b_query_sampler = (pfn_nvk_bridge_query_sampler)dlsym(g_be.vk_lib, "nvk_macos_bridge_query_sampler");
    g_be.b_query_sem     = (pfn_nvk_bridge_query_sem)dlsym(g_be.vk_lib, "nvk_macos_bridge_query_semaphore");
    g_be.b_dup_sem_pool  = (pfn_nvk_bridge_dup_sem_pool)dlsym(g_be.vk_lib, "nvk_macos_bridge_dup_sem_pool");
+   g_be.b_reg_promo     = (pfn_nvk_bridge_register_promo_table)dlsym(g_be.vk_lib, "nvk_macos_bridge_register_promo_table");
+   g_be.b_bda_hint      = (pfn_nvk_bridge_record_bda_hint)dlsym(g_be.vk_lib, "nvk_macos_bridge_record_bda_hint");
    g_be.has_bridge = (g_be.b_query_dev && g_be.b_query_mem && g_be.b_query_iview && g_be.b_query_sampler);
 
    /* Optional VKD3D-Proton native arm64 shader compiler dylib (Step 4) */
@@ -263,6 +270,19 @@ struct vkd_swapchain {
    uint64_t       present_seq;
    VkCommandPool  cmd_pool;
    VkCommandBuffer cmd_bufs[NVK_VKD_WSI_MAX_IMAGES];
+   bool           pack_422;
+   bool           is_srgb;
+   VkSemaphore    pack_sem;
+   VkDescriptorSetLayout pack_ds_layout;
+   VkPipelineLayout pack_pipe_layout;
+   VkPipeline     pack_pipeline;
+   VkDescriptorPool pack_desc_pool;
+   VkCommandPool  pack_cmd_pool;
+   VkCommandBuffer pack_cmd_bufs[NVK_VKD_WSI_MAX_IMAGES];
+   VkImageView    pack_views[NVK_VKD_WSI_MAX_IMAGES];
+   VkBuffer       pack_vram_bufs[NVK_VKD_WSI_MAX_IMAGES];
+   VkDeviceMemory pack_vram_mems[NVK_VKD_WSI_MAX_IMAGES];
+   VkDescriptorSet pack_desc_sets[NVK_VKD_WSI_MAX_IMAGES];
    uint64_t       img_present_seq[NVK_VKD_WSI_MAX_IMAGES];
    uint32_t       next_idx;
    struct vkd_swapchain *next;
@@ -416,6 +436,12 @@ static void *vkd_ring_worker_main(void *arg) {
                memcpy(&req2, scratch, sizeof(req2));
                w->ds->procs.vkResetCommandPool(w->ds->dev, (VkCommandPool)req2.pool, req2.flags);
             }
+         } else if (rec->opcode == NVK_VKD_REC_HINT_BDA_VA) {
+            struct nvk_vkd_bda_hint_rec h;
+            if (rec->payload_len >= sizeof(h) && g_be.b_bda_hint) {
+               memcpy(&h, scratch, sizeof(h));
+               g_be.b_bda_hint(w->ds->dev, h.va, h.weight);
+            }
          } else {
             int64_t rv = 0;
             vkd_gen_dispatch(w->ds->client, &w->ds->procs, rec->opcode,
@@ -445,6 +471,41 @@ static struct vkd_dev_state *first_dev(struct vkd_client *c) {
    return d;
 }
 
+static void destroy_swapchain_pack_resources(struct vkd_dev_state *ds, struct vkd_swapchain *sc) {
+   if (sc->pack_cmd_pool && ds->procs.vkDestroyCommandPool)
+      ds->procs.vkDestroyCommandPool(ds->dev, sc->pack_cmd_pool, NULL);
+   sc->pack_cmd_pool = VK_NULL_HANDLE;
+   if (sc->pack_sem && ds->procs.vkDestroySemaphore)
+      ds->procs.vkDestroySemaphore(ds->dev, sc->pack_sem, NULL);
+   sc->pack_sem = VK_NULL_HANDLE;
+   for (uint32_t i = 0; i < sc->image_count; i++) {
+      if (sc->pack_views[i] && ds->procs.vkDestroyImageView)
+         ds->procs.vkDestroyImageView(ds->dev, sc->pack_views[i], NULL);
+      sc->pack_views[i] = VK_NULL_HANDLE;
+      if (sc->pack_vram_bufs[i] && ds->procs.vkDestroyBuffer)
+         ds->procs.vkDestroyBuffer(ds->dev, sc->pack_vram_bufs[i], NULL);
+      sc->pack_vram_bufs[i] = VK_NULL_HANDLE;
+      if (sc->pack_vram_mems[i] && ds->procs.vkFreeMemory)
+         ds->procs.vkFreeMemory(ds->dev, sc->pack_vram_mems[i], NULL);
+      sc->pack_vram_mems[i] = VK_NULL_HANDLE;
+      sc->pack_desc_sets[i] = VK_NULL_HANDLE;
+      sc->pack_cmd_bufs[i] = VK_NULL_HANDLE;
+   }
+   if (sc->pack_desc_pool && ds->procs.vkDestroyDescriptorPool)
+      ds->procs.vkDestroyDescriptorPool(ds->dev, sc->pack_desc_pool, NULL);
+   sc->pack_desc_pool = VK_NULL_HANDLE;
+   if (sc->pack_pipeline && ds->procs.vkDestroyPipeline)
+      ds->procs.vkDestroyPipeline(ds->dev, sc->pack_pipeline, NULL);
+   sc->pack_pipeline = VK_NULL_HANDLE;
+   if (sc->pack_pipe_layout && ds->procs.vkDestroyPipelineLayout)
+      ds->procs.vkDestroyPipelineLayout(ds->dev, sc->pack_pipe_layout, NULL);
+   sc->pack_pipe_layout = VK_NULL_HANDLE;
+   if (sc->pack_ds_layout && ds->procs.vkDestroyDescriptorSetLayout)
+      ds->procs.vkDestroyDescriptorSetLayout(ds->dev, sc->pack_ds_layout, NULL);
+   sc->pack_ds_layout = VK_NULL_HANDLE;
+   sc->pack_422 = false;
+}
+
 static void destroy_dev_state(struct vkd_dev_state *ds) {
    if (ds->ring_slab) {
       for (uint32_t i = 0; i < NVK_VKD_TOTAL_RING_SLOTS; i++) {
@@ -454,11 +515,14 @@ static void destroy_dev_state(struct vkd_dev_state *ds) {
       for (uint32_t i = 0; i < NVK_VKD_TOTAL_RING_SLOTS; i++) {
          if (ds->workers[i].started) pthread_join(ds->workers[i].thread, NULL);
       }
-      munmap(ds->ring_slab, (size_t)NVK_VKD_RING_SLAB_SIZE);
+      if (g_be.b_reg_promo)
+         g_be.b_reg_promo(ds->dev, NULL, 0);
+      munmap(ds->ring_slab, (size_t)NVK_VKD_RING_TOTAL_SHM_SIZE);
    }
    if (ds->ring_fd >= 0) close(ds->ring_fd);
    for (struct vkd_swapchain *sc = ds->swapchains; sc; ) {
       struct vkd_swapchain *nx = sc->next;
+      destroy_swapchain_pack_resources(ds, sc);
       if (sc->cmd_pool && ds->procs.vkDestroyCommandPool)
          ds->procs.vkDestroyCommandPool(ds->dev, sc->cmd_pool, NULL);
       if (sc->present_sem && ds->procs.vkDestroySemaphore)
@@ -505,16 +569,18 @@ static void handle_setup_ring(struct vkd_client *c, int reply_fd, const uint8_t 
    snprintf(name, sizeof(name), "/nvkvkd%u_%llx", (unsigned)getpid(), (unsigned long long)seq);
    int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
    if (fd >= 0) shm_unlink(name);
-   if (fd < 0 || ftruncate(fd, (off_t)NVK_VKD_RING_SLAB_SIZE) != 0) {
+   if (fd < 0 || ftruncate(fd, (off_t)NVK_VKD_RING_TOTAL_SHM_SIZE) != 0) {
       if (fd >= 0) close(fd);
       rh.status = -ENOMEM; nvk_vkd_send_msg(reply_fd, &rh, NULL, -1); return;
    }
-   void *map = mmap(NULL, (size_t)NVK_VKD_RING_SLAB_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+   void *map = mmap(NULL, (size_t)NVK_VKD_RING_TOTAL_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
    if (map == MAP_FAILED) {
       close(fd); rh.status = -ENOMEM; nvk_vkd_send_msg(reply_fd, &rh, NULL, -1); return;
    }
    ds->ring_fd = fd;
    ds->ring_slab = (uint8_t *)map;
+   if (g_be.b_reg_promo)
+      g_be.b_reg_promo(ds->dev, ds->ring_slab + NVK_VKD_RING_SLAB_SIZE, NVK_VKD_PROMO_SHM_SIZE);
    for (uint32_t i = 0; i < NVK_VKD_TOTAL_RING_SLOTS; i++) {
       ds->workers[i].ds = ds;
       ds->workers[i].slot = i;
@@ -524,7 +590,7 @@ static void handle_setup_ring(struct vkd_client *c, int reply_fd, const uint8_t 
          ds->workers[i].started = true;
    }
    struct nvk_vkd_ring_setup_resp resp = {
-      .total_size = NVK_VKD_RING_SLAB_SIZE,
+      .total_size = NVK_VKD_RING_TOTAL_SHM_SIZE,
       .slot_count = NVK_VKD_TOTAL_RING_SLOTS,
       .slot_size = NVK_VKD_RING_SLOT_SIZE,
       .hdr_size = NVK_VKD_RING_HDR_SIZE,
@@ -624,11 +690,11 @@ static void handle_vk_call(struct vkd_client *c, int reply_fd, uint8_t *req, uin
       float *bumped_prios = NULL;
       static const float k_prio_one = 1.0f;
 
+      VkQueueFamilyProperties qfps[64];
+      uint32_t qfcnt = 0;
       if (gqfp) {
-         uint32_t qfcnt = 0;
          gqfp(pd, &qfcnt, NULL);
          if (qfcnt > 0 && qfcnt <= 64) {
-            VkQueueFamilyProperties qfps[64];
             gqfp(pd, &qfcnt, qfps);
             for (uint32_t i = 0; i < qfcnt; i++) {
                VkQueueFlags fl = qfps[i].queueFlags;
@@ -723,10 +789,18 @@ static void handle_vk_call(struct vkd_client *c, int reply_fd, uint8_t *req, uin
          vkd_gen_load_dev_procs(&ds->procs, gdpa, dev);
          PFN_vkGetDeviceQueue gdq = (PFN_vkGetDeviceQueue)g_be.gipa(c->inst, "vkGetDeviceQueue");
          if (gdq && ci->queueCreateInfoCount > 0 && ci->pQueueCreateInfos) {
+            uint32_t dq_qfi = ci->pQueueCreateInfos[0].queueFamilyIndex;
+            for (uint32_t k = 0; k < ci->queueCreateInfoCount; k++) {
+               uint32_t qfi = ci->pQueueCreateInfos[k].queueFamilyIndex;
+               if (qfi < qfcnt && (qfps[qfi].queueFlags & VK_QUEUE_COMPUTE_BIT)) {
+                  dq_qfi = qfi;
+                  break;
+               }
+            }
             VkQueue dq = VK_NULL_HANDLE;
-            gdq(dev, ci->pQueueCreateInfos[0].queueFamilyIndex, 0, &dq);
+            gdq(dev, dq_qfi, 0, &dq);
             ds->default_queue = dq;
-            ds->default_qfi = ci->pQueueCreateInfos[0].queueFamilyIndex;
+            ds->default_qfi = dq_qfi;
          }
          if (have_copy_q && transfer_qfi != UINT32_MAX && gdq) {
             VkQueue cq = VK_NULL_HANDLE;
@@ -1081,7 +1155,38 @@ static void handle_wsi_create(struct vkd_client *c, int reply_fd, const uint8_t 
    if (n < 3) n = 3;
    if (n > NVK_VKD_WSI_MAX_IMAGES) n = NVK_VKD_WSI_MAX_IMAGES;
    uint32_t bpp = (wr->format == VK_FORMAT_R16G16B16A16_SFLOAT) ? 8U : 4U;
-   uint32_t pitch = (wr->width * bpp + 255U) & ~255U;
+
+   const char *p422_env = getenv("NVK_VKD_WSI_PACK_422");
+   if (!p422_env || !p422_env[0]) p422_env = getenv("NVK_WSI_PACK_422");
+   const bool p422_fmt_ok = (wr->format == VK_FORMAT_B8G8R8A8_UNORM ||
+                             wr->format == VK_FORMAT_B8G8R8A8_SRGB ||
+                             wr->format == VK_FORMAT_R8G8B8A8_UNORM ||
+                             wr->format == VK_FORMAT_R8G8B8A8_SRGB);
+   const bool is_srgb = (wr->format == VK_FORMAT_B8G8R8A8_SRGB ||
+                         wr->format == VK_FORMAT_R8G8B8A8_SRGB);
+   bool want_pack_422 = (getenv("NVK_VKD_BACKEND_LIB") == NULL) &&
+                        !(p422_env && p422_env[0] == '0') &&
+                        p422_fmt_ok &&
+                        (wr->width >= 64U) && ((wr->width & 1U) == 0U) &&
+                        ds->default_queue != VK_NULL_HANDLE &&
+                        ds->procs.vkCreateShaderModule &&
+                        ds->procs.vkCreateDescriptorSetLayout &&
+                        ds->procs.vkCreatePipelineLayout &&
+                        ds->procs.vkCreateComputePipelines &&
+                        ds->procs.vkCreateDescriptorPool &&
+                        ds->procs.vkAllocateDescriptorSets &&
+                        ds->procs.vkUpdateDescriptorSets &&
+                        ds->procs.vkCreateImageView &&
+                        ds->procs.vkCmdBindPipeline &&
+                        ds->procs.vkCmdBindDescriptorSets &&
+                        ds->procs.vkCmdPushConstants &&
+                        ds->procs.vkCmdDispatch &&
+                        ds->procs.vkCmdPipelineBarrier &&
+                        ds->procs.vkCmdCopyBuffer2;
+
+   uint32_t pitch = want_pack_422
+                       ? (((wr->width / 2U) * 4U + 255U) & ~255U)
+                       : ((wr->width * bpp + 255U) & ~255U);
    uint64_t staging_sz = ((uint64_t)pitch * wr->height + 16383ULL) & ~16383ULL;
 
    struct vkd_swapchain *sc = calloc(1, sizeof(*sc));
@@ -1094,6 +1199,7 @@ static void handle_wsi_create(struct vkd_client *c, int reply_fd, const uint8_t 
    sc->image_count = n;
    sc->staging_size = staging_sz;
    sc->present_sem_id = UINT32_MAX;
+   sc->is_srgb = is_srgb;
 
    VkSemaphoreTypeCreateInfo tci = {
       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
@@ -1159,7 +1265,8 @@ static void handle_wsi_create(struct vkd_client *c, int reply_fd, const uint8_t 
          .mipLevels = 1, .arrayLayers = 1,
          .samples = VK_SAMPLE_COUNT_1_BIT,
          .tiling = VK_IMAGE_TILING_OPTIMAL,
-         .usage = wr->image_usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+         .usage = wr->image_usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                  (want_pack_422 ? VK_IMAGE_USAGE_SAMPLED_BIT : 0U),
          .sharingMode = (wr->image_sharing_mode == VK_SHARING_MODE_CONCURRENT)
                            ? VK_SHARING_MODE_EXCLUSIVE
                            : (VkSharingMode)wr->image_sharing_mode,
@@ -1200,6 +1307,221 @@ static void handle_wsi_create(struct vkd_client *c, int reply_fd, const uint8_t 
       resp.staging_bufs[i] = (uint64_t)sc->staging_bufs[i];
       resp.staging_mems[i] = (uint64_t)sc->staging_mems[i];
    }
+
+   if (want_pack_422) {
+      VkResult pres = VK_SUCCESS;
+      VkShaderModule sm = VK_NULL_HANDLE;
+      const VkDescriptorSetLayoutBinding bindings[2] = {
+         { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+           .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+         { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+           .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+      };
+      const VkDescriptorSetLayoutCreateInfo dsl_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 2, .pBindings = bindings,
+      };
+      pres = ds->procs.vkCreateDescriptorSetLayout(ds->dev, &dsl_ci, NULL, &sc->pack_ds_layout);
+      if (pres == VK_SUCCESS) {
+         const VkPushConstantRange pcr = { .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .offset = 0, .size = 16 };
+         const VkPipelineLayoutCreateInfo pl_ci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 1, .pSetLayouts = &sc->pack_ds_layout,
+            .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr,
+         };
+         pres = ds->procs.vkCreatePipelineLayout(ds->dev, &pl_ci, NULL, &sc->pack_pipe_layout);
+      }
+      if (pres == VK_SUCCESS) {
+         const VkShaderModuleCreateInfo sm_ci = {
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = sizeof(wsi_pack_ycocg422_spv),
+            .pCode = wsi_pack_ycocg422_spv,
+         };
+         pres = ds->procs.vkCreateShaderModule(ds->dev, &sm_ci, NULL, &sm);
+      }
+      if (pres == VK_SUCCESS) {
+         const VkComputePipelineCreateInfo cp_ci = {
+            .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                       .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = sm, .pName = "main" },
+            .layout = sc->pack_pipe_layout,
+         };
+         pres = ds->procs.vkCreateComputePipelines(ds->dev, VK_NULL_HANDLE, 1, &cp_ci, NULL, &sc->pack_pipeline);
+      }
+      if (sm && ds->procs.vkDestroyShaderModule)
+         ds->procs.vkDestroyShaderModule(ds->dev, sm, NULL);
+      if (pres == VK_SUCCESS) {
+         const uint32_t max_sets = (n * 2U > 16U) ? (n * 2U) : 16U;
+         const VkDescriptorPoolSize psizes[2] = {
+            { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, max_sets },
+            { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, max_sets },
+         };
+         const VkDescriptorPoolCreateInfo dp_ci = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .maxSets = max_sets, .poolSizeCount = 2, .pPoolSizes = psizes,
+         };
+         pres = ds->procs.vkCreateDescriptorPool(ds->dev, &dp_ci, NULL, &sc->pack_desc_pool);
+      }
+      if (pres == VK_SUCCESS && ds->procs.vkCreateSemaphore) {
+         pres = ds->procs.vkCreateSemaphore(ds->dev, &sci, NULL, &sc->pack_sem);
+      }
+      if (pres == VK_SUCCESS && ds->procs.vkCreateCommandPool) {
+         const VkCommandPoolCreateInfo pcp_ci = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+            .queueFamilyIndex = ds->default_qfi,
+         };
+         pres = ds->procs.vkCreateCommandPool(ds->dev, &pcp_ci, NULL, &sc->pack_cmd_pool);
+      }
+      if (pres == VK_SUCCESS && ds->procs.vkAllocateCommandBuffers) {
+         const VkCommandBufferAllocateInfo pcb_ai = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = sc->pack_cmd_pool,
+            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = n,
+         };
+         pres = ds->procs.vkAllocateCommandBuffers(ds->dev, &pcb_ai, sc->pack_cmd_bufs);
+      }
+      const uint32_t pc[4] = { wr->width, wr->height, pitch / 4U, is_srgb ? 1U : 0U };
+      const uint32_t gx = ((wr->width / 2U) + 15U) / 16U;
+      const uint32_t gy = (wr->height + 7U) / 8U;
+      for (uint32_t i = 0; i < n && pres == VK_SUCCESS; i++) {
+         const VkBufferCreateInfo pb_ci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = staging_sz,
+            .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+         };
+         pres = ds->procs.vkCreateBuffer(ds->dev, &pb_ci, NULL, &sc->pack_vram_bufs[i]);
+         if (pres == VK_SUCCESS) {
+            VkMemoryRequirements mr; memset(&mr, 0, sizeof(mr));
+            ds->procs.vkGetBufferMemoryRequirements(ds->dev, sc->pack_vram_bufs[i], &mr);
+            VkMemoryAllocateInfo mai = {
+               .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+               .allocationSize = mr.size > staging_sz ? mr.size : staging_sz,
+               .memoryTypeIndex = find_mem_type(ds, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+            };
+            pres = ds->procs.vkAllocateMemory(ds->dev, &mai, NULL, &sc->pack_vram_mems[i]);
+            if (pres == VK_SUCCESS)
+               pres = ds->procs.vkBindBufferMemory(ds->dev, sc->pack_vram_bufs[i], sc->pack_vram_mems[i], 0);
+         }
+         if (pres == VK_SUCCESS) {
+            const VkImageViewCreateInfo iv_ci = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+               .image = sc->images[i],
+               .viewType = VK_IMAGE_VIEW_TYPE_2D,
+               .format = (VkFormat)wr->format,
+               .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+            };
+            pres = ds->procs.vkCreateImageView(ds->dev, &iv_ci, NULL, &sc->pack_views[i]);
+         }
+         if (pres == VK_SUCCESS) {
+            const VkDescriptorSetAllocateInfo dsa_ci = {
+               .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+               .descriptorPool = sc->pack_desc_pool,
+               .descriptorSetCount = 1,
+               .pSetLayouts = &sc->pack_ds_layout,
+            };
+            pres = ds->procs.vkAllocateDescriptorSets(ds->dev, &dsa_ci, &sc->pack_desc_sets[i]);
+         }
+         if (pres == VK_SUCCESS) {
+            const VkDescriptorImageInfo dii = { .imageView = sc->pack_views[i], .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            const VkDescriptorBufferInfo dbi = { .buffer = sc->pack_vram_bufs[i], .offset = 0, .range = staging_sz };
+            const VkWriteDescriptorSet writes[2] = {
+               { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sc->pack_desc_sets[i],
+                 .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &dii },
+               { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sc->pack_desc_sets[i],
+                 .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi },
+            };
+            ds->procs.vkUpdateDescriptorSets(ds->dev, 2, writes, 0, NULL);
+
+            VkCommandBuffer pcb = sc->pack_cmd_bufs[i];
+            const VkCommandBufferBeginInfo bi = {
+               .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+               .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
+            };
+            ds->procs.vkBeginCommandBuffer(pcb, &bi);
+            VkImageMemoryBarrier img_bar = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+               .srcAccessMask = 0,
+               .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+               .oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+               .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .image = sc->images[i],
+               .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+            };
+            ds->procs.vkCmdPipelineBarrier(pcb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &img_bar);
+            ds->procs.vkCmdBindPipeline(pcb, VK_PIPELINE_BIND_POINT_COMPUTE, sc->pack_pipeline);
+            ds->procs.vkCmdBindDescriptorSets(pcb, VK_PIPELINE_BIND_POINT_COMPUTE, sc->pack_pipe_layout,
+                                              0, 1, &sc->pack_desc_sets[i], 0, NULL);
+            ds->procs.vkCmdPushConstants(pcb, sc->pack_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+            ds->procs.vkCmdDispatch(pcb, gx, gy, 1);
+            img_bar.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            img_bar.dstAccessMask = 0;
+            img_bar.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            img_bar.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            const VkBufferMemoryBarrier buf_bar = {
+               .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+               .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+               .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .buffer = sc->pack_vram_bufs[i], .offset = 0, .size = staging_sz,
+            };
+            ds->procs.vkCmdPipelineBarrier(pcb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &buf_bar, 1, &img_bar);
+            ds->procs.vkEndCommandBuffer(pcb);
+
+            VkCommandBuffer ccb = sc->cmd_bufs[i];
+            if (ccb) {
+               ds->procs.vkBeginCommandBuffer(ccb, &bi);
+               const VkBufferCopy2 creg = { .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2, .size = staging_sz };
+               const VkCopyBufferInfo2 cbi = {
+                  .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+                  .srcBuffer = sc->pack_vram_bufs[i],
+                  .dstBuffer = sc->staging_bufs[i],
+                  .regionCount = 1, .pRegions = &creg,
+               };
+               ds->procs.vkCmdCopyBuffer2(ccb, &cbi);
+               ds->procs.vkEndCommandBuffer(ccb);
+            }
+         }
+      }
+      if (pres == VK_SUCCESS) {
+         sc->pack_422 = true;
+         fprintf(stderr, "[nvk-vkd][wsi-pack] 2:1 YCoCg422 GPU compute pack enabled (%ux%u, stride=%u B, %.2f MB/frame)\n",
+                 wr->width, wr->height, pitch, staging_sz / (1024.0 * 1024.0));
+      } else {
+         destroy_swapchain_pack_resources(ds, sc);
+         pitch = (wr->width * bpp + 255U) & ~255U;
+         staging_sz = ((uint64_t)pitch * wr->height + 16383ULL) & ~16383ULL;
+         sc->row_pitch = pitch;
+         sc->staging_size = staging_sz;
+         for (uint32_t i = 0; i < n; i++) {
+            if (sc->staging_bufs[i] && ds->procs.vkDestroyBuffer) ds->procs.vkDestroyBuffer(ds->dev, sc->staging_bufs[i], NULL);
+            if (sc->staging_mems[i] && ds->procs.vkFreeMemory) ds->procs.vkFreeMemory(ds->dev, sc->staging_mems[i], NULL);
+            sc->staging_bufs[i] = VK_NULL_HANDLE;
+            sc->staging_mems[i] = VK_NULL_HANDLE;
+            VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = staging_sz, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT };
+            if (ds->procs.vkCreateBuffer) ds->procs.vkCreateBuffer(ds->dev, &bci, NULL, &sc->staging_bufs[i]);
+            if (sc->staging_bufs[i] && ds->procs.vkGetBufferMemoryRequirements && ds->procs.vkAllocateMemory && ds->procs.vkBindBufferMemory) {
+               VkMemoryRequirements mr; memset(&mr, 0, sizeof(mr));
+               ds->procs.vkGetBufferMemoryRequirements(ds->dev, sc->staging_bufs[i], &mr);
+               uint32_t staging_mt = find_mem_type(ds, mr.memoryTypeBits, staging_req);
+               if ((mp.memoryTypes[staging_mt].propertyFlags & staging_req) != staging_req)
+                  staging_mt = find_mem_type(ds, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+               VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size > staging_sz ? mr.size : staging_sz, .memoryTypeIndex = staging_mt };
+               ds->procs.vkAllocateMemory(ds->dev, &mai, NULL, &sc->staging_mems[i]);
+               if (sc->staging_mems[i]) ds->procs.vkBindBufferMemory(ds->dev, sc->staging_bufs[i], sc->staging_mems[i], 0);
+            }
+            resp.staging_bufs[i] = (uint64_t)sc->staging_bufs[i];
+            resp.staging_mems[i] = (uint64_t)sc->staging_mems[i];
+         }
+      }
+   }
+
    sc->next = ds->swapchains; ds->swapchains = sc;
    resp.vk_result = VK_SUCCESS;
    resp.image_count = n;
@@ -1208,6 +1530,8 @@ static void handle_wsi_create(struct vkd_client *c, int reply_fd, const uint8_t 
    resp.present_sem_id = sc->present_sem_id;
    resp.row_pitch = pitch;
    resp.staging_size = staging_sz;
+   resp.wsi_flags = (sc->pack_422 ? NVK_VKD_WSI_FLAG_PACK_422 : 0U) |
+                    (sc->is_srgb ? NVK_VKD_WSI_FLAG_SRGB : 0U);
    rh.payload_len = sizeof(resp);
    nvk_vkd_send_msg(reply_fd, &rh, &resp, -1);
 }
@@ -1269,7 +1593,73 @@ static void handle_wsi_present(struct vkd_client *c, int reply_fd, const uint8_t
          if (sc->id == pr->swapchain_id && pr->image_index < sc->image_count) {
             uint64_t seq = ++sc->present_seq;
             VkCommandBuffer cb = sc->cmd_bufs[pr->image_index];
-            if (cb && ds->procs.vkBeginCommandBuffer && ds->procs.vkCmdCopyImageToBuffer2 &&
+            if (sc->pack_422 && sc->pack_cmd_bufs[pr->image_index] && cb &&
+                ds->procs.vkQueueSubmit2) {
+               uint32_t wait_cnt = pr->wait_sem_count;
+               const uint32_t avail_sems = (rlen - (uint32_t)sizeof(*pr)) / (uint32_t)sizeof(uint64_t);
+               if (wait_cnt > avail_sems) wait_cnt = avail_sems;
+               VkSemaphoreSubmitInfo stack_waits[16];
+               VkSemaphoreSubmitInfo *waits = stack_waits;
+               if (wait_cnt > 16) {
+                  waits = calloc(wait_cnt, sizeof(*waits));
+                  if (!waits) { waits = stack_waits; wait_cnt = 16; }
+               }
+               for (uint32_t wi = 0; wi < wait_cnt; wi++) {
+                  uint64_t sem_h = 0;
+                  memcpy(&sem_h, req + sizeof(*pr) + (size_t)wi * sizeof(uint64_t), sizeof(sem_h));
+                  waits[wi] = (VkSemaphoreSubmitInfo) {
+                     .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                     .semaphore = (VkSemaphore)sem_h,
+                     .value = 0,
+                     .stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                  };
+               }
+               VkQueue gfx_q = pr->queue ? (VkQueue)pr->queue : ds->default_queue;
+               VkSemaphoreSubmitInfo psig = {
+                  .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                  .semaphore = sc->pack_sem,
+                  .value = seq,
+                  .stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+               };
+               VkCommandBufferSubmitInfo pcbsi = {
+                  .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                  .commandBuffer = sc->pack_cmd_bufs[pr->image_index],
+               };
+               VkSubmitInfo2 psi = {
+                  .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+                  .waitSemaphoreInfoCount = wait_cnt,
+                  .pWaitSemaphoreInfos = wait_cnt ? waits : NULL,
+                  .commandBufferInfoCount = 1, .pCommandBufferInfos = &pcbsi,
+                  .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &psig,
+               };
+               ds->procs.vkQueueSubmit2(gfx_q, 1, &psi, VK_NULL_HANDLE);
+               if (waits != stack_waits) free(waits);
+
+               VkSemaphoreSubmitInfo pwait = {
+                  .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                  .semaphore = sc->pack_sem,
+                  .value = seq,
+                  .stageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+               };
+               VkSemaphoreSubmitInfo sig = {
+                  .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                  .semaphore = sc->present_sem,
+                  .value = seq,
+                  .stageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+               };
+               VkCommandBufferSubmitInfo cbsi = {
+                  .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                  .commandBuffer = cb,
+               };
+               VkSubmitInfo2 si = {
+                  .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+                  .waitSemaphoreInfoCount = 1, .pWaitSemaphoreInfos = &pwait,
+                  .commandBufferInfoCount = 1, .pCommandBufferInfos = &cbsi,
+                  .signalSemaphoreInfoCount = sc->present_sem ? 1 : 0, .pSignalSemaphoreInfos = &sig,
+               };
+               VkQueue copy_q = ds->copy_queue ? ds->copy_queue : gfx_q;
+               ds->procs.vkQueueSubmit2(copy_q, 1, &si, (VkFence)pr->present_fence);
+            } else if (cb && ds->procs.vkBeginCommandBuffer && ds->procs.vkCmdCopyImageToBuffer2 &&
                 ds->procs.vkEndCommandBuffer && ds->procs.vkQueueSubmit2) {
                VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
                ds->procs.vkBeginCommandBuffer(cb, &bi);
@@ -1393,6 +1783,8 @@ static void handle_wsi_destroy(struct vkd_client *c, int reply_fd, const uint8_t
             if ((*pp)->id == dr->swapchain_id) {
                struct vkd_swapchain *sc = *pp; *pp = sc->next;
                if (ds->copy_queue && ds->procs.vkQueueWaitIdle) ds->procs.vkQueueWaitIdle(ds->copy_queue);
+               if (sc->pack_422 && ds->default_queue && ds->procs.vkQueueWaitIdle) ds->procs.vkQueueWaitIdle(ds->default_queue);
+               destroy_swapchain_pack_resources(ds, sc);
                if (sc->cmd_pool && ds->procs.vkDestroyCommandPool) ds->procs.vkDestroyCommandPool(ds->dev, sc->cmd_pool, NULL);
                if (sc->present_sem && ds->procs.vkDestroySemaphore) ds->procs.vkDestroySemaphore(ds->dev, sc->present_sem, NULL);
                for (uint32_t i = 0; i < sc->image_count; i++) {

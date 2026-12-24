@@ -147,6 +147,9 @@ struct thunk_mem_rec {
    void                            *active_map;
    uint64_t                         active_map_size;
    bool                             active_is_placed;
+   bool                             in_shd_list;
+   struct nvk_thunk_shadow_ext_meta *promo_ext_meta;
+   uint32_t                         promo_slot_idx;
    struct thunk_mem_rec            *shadow_next;
    struct thunk_mem_rec            *hash_next;
 };
@@ -187,6 +190,7 @@ struct thunk_device {
    int                                ring_fd;
    uint8_t                           *ring_slab;
    uint64_t                           ring_slab_size;
+   uint32_t                           promo_epoch_seen;
    struct thunk_device_ring_slot {
       struct nvk_vkd_ring_view view;
       pthread_mutex_t          lock;
@@ -220,6 +224,7 @@ struct thunk_device {
    struct thunk_sampler_rec          *sampler_buckets[256];
    struct thunk_sem_rec              *sem_buckets[512];
    struct thunk_cmdpool_rec          *pool_buckets[128];
+   struct thunk_cmdbuf               *cmdbufs_head;
 };
 
 struct thunk_queue {
@@ -234,6 +239,12 @@ struct thunk_cmdbuf {
    struct thunk_device  *dev;
    uint64_t              pool_handle;
    uint32_t              ring_slot;
+   uint8_t              *tape_buf;
+   uint32_t              tape_len;
+   uint32_t              tape_cap;
+   uint32_t              tape_last_rec_off;
+   struct thunk_cmdbuf  *dev_prev;
+   struct thunk_cmdbuf  *dev_next;
 };
 
 struct thunk_surface {
@@ -262,6 +273,8 @@ struct thunk_swapchain {
    void                       *staging_cpus[NVK_VKD_WSI_MAX_IMAGES];
    void                       *mtl_bufs[NVK_VKD_WSI_MAX_IMAGES];
    uint64_t                    staging_size;
+   bool                        packed_422;
+   bool                        is_srgb;
    uint32_t                    next_idx;
 };
 #define THUNK_SWAPCHAIN_MAGIC 0x5448535743484E31ULL
@@ -271,6 +284,7 @@ static void thunk_send_cmd_ring(struct thunk_cmdbuf *cb, uint32_t op, const void
 static void thunk_drain_cmd_ring(struct thunk_cmdbuf *cb);
 static void thunk_send_ctrl_ring(struct thunk_device *dev, uint32_t op, const void *data, uint32_t len);
 static void thunk_drain_ctrl_ring(struct thunk_device *dev);
+static void thunk_drain_all_cmd_rings(struct thunk_device *dev);
 static int  thunk_rpc_vk_call(struct thunk_conn *conn, uint32_t op, const void *req, uint32_t req_len,
                               uint8_t **out_resp, uint32_t *out_resp_len, int64_t *out_ret_val);
 static void thunk_cache_buffer_create(struct thunk_device *dev, VkBuffer buf, const VkBufferCreateInfo *ci);
@@ -281,6 +295,7 @@ static void thunk_cache_as_destroy(struct thunk_device *dev, VkAccelerationStruc
 static void thunk_cache_dut_create(VkDescriptorUpdateTemplate dut, const VkDescriptorUpdateTemplateCreateInfo *ci);
 static void thunk_cache_dut_destroy(VkDescriptorUpdateTemplate dut);
 static void thunk_forget_memory_rec(struct thunk_device *dev, uint64_t mh);
+static struct thunk_mem_rec *mem_find(struct thunk_device *dev, uint64_t h);
 
 #include "gen_vk_thunk_client.inc"
 
@@ -536,6 +551,14 @@ static kern_return_t th_shd_forward(const th_exc_raise64_t *orig) {
    return kr;
 }
 
+static inline struct nvk_thunk_shadow_ext_meta *th_shd_get_ext(struct thunk_mem_rec *m) {
+   if (m->promo_ext_meta)
+      return m->promo_ext_meta;
+   if (m->shadow_base && m->info.shadow_ext_meta_off > 0)
+      return (struct nvk_thunk_shadow_ext_meta *)(m->shadow_base + m->info.shadow_ext_meta_off);
+   return NULL;
+}
+
 static bool th_shd_handle_write_fault(uint64_t addr) {
    bool handled = false;
    pthread_rwlock_rdlock(&g_shd_lock);
@@ -550,14 +573,11 @@ static bool th_shd_handle_write_fault(uint64_t addr) {
          if (cend > m->active_map_size) cend = m->active_map_size;
          if (mprotect((void *)(base + cstart), (size_t)(cend - cstart),
                       PROT_READ | PROT_WRITE) == 0) {
-            if (m->shadow_base && m->info.shadow_ext_meta_off > 0) {
-               struct nvk_thunk_shadow_ext_meta *ext =
-                  (struct nvk_thunk_shadow_ext_meta *)(m->shadow_base + m->info.shadow_ext_meta_off);
-               if (ext->magic == NVK_THUNK_SHADOW_META_MAGIC && chunk < ext->num_chunks) {
-                  __atomic_fetch_or(&ext->dirty_bits[chunk >> 6],
-                                    1ULL << (chunk & 63u), __ATOMIC_RELEASE);
-                  __atomic_store_n(&ext->has_dirty, 1U, __ATOMIC_RELEASE);
-               }
+            struct nvk_thunk_shadow_ext_meta *ext = th_shd_get_ext(m);
+            if (ext && ext->magic == NVK_THUNK_SHADOW_META_MAGIC && chunk < ext->num_chunks) {
+               __atomic_fetch_or(&ext->dirty_bits[chunk >> 6],
+                                 1ULL << (chunk & 63u), __ATOMIC_RELEASE);
+               __atomic_store_n(&ext->has_dirty, 1U, __ATOMIC_RELEASE);
             }
             handled = true;
          }
@@ -651,14 +671,76 @@ static void th_shd_init_once(void) {
    g_shd_ready = true;
 }
 
+static void thunk_sync_promotions(struct thunk_device *dev) {
+   if (!dev->ring_slab || dev->ring_slab_size < NVK_VKD_RING_TOTAL_SHM_SIZE)
+      return;
+   struct nvk_vkd_promo_table *tbl =
+      (struct nvk_vkd_promo_table *)(dev->ring_slab + NVK_VKD_RING_SLAB_SIZE);
+   if (__atomic_load_n(&tbl->magic, __ATOMIC_ACQUIRE) != NVK_VKD_PROMO_MAGIC)
+      return;
+   uint32_t ep = __atomic_load_n(&tbl->epoch, __ATOMIC_ACQUIRE);
+   if (ep == dev->promo_epoch_seen)
+      return;
+
+   pthread_mutex_lock(&dev->mem_lock);
+   dev->promo_epoch_seen = ep;
+   pthread_rwlock_wrlock(&g_shd_lock);
+   for (uint32_t i = 0; i < NVK_VKD_PROMO_MAX_SLOTS; i++) {
+      struct nvk_vkd_promo_slot *s = &tbl->slots[i];
+      uint32_t st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+      if (st == 1U && s->mem_handle != 0ULL) {
+         struct thunk_mem_rec *m = mem_find(dev, s->mem_handle);
+         if (m && m->info.kind == NVK_THUNK_MEM_GART && m->active_map &&
+             !m->promo_ext_meta) {
+            pthread_once(&g_shd_once, th_shd_init_once);
+            if (g_shd_ready) {
+               uint32_t nw = s->ext.dirty_words;
+               if (nw > 64U) nw = 64U;
+               for (uint32_t w = 0; w < nw; w++) {
+                  uint64_t mask = ~0ULL;
+                  if (w == nw - 1U && (s->ext.num_chunks & 63U) != 0U)
+                     mask = (1ULL << (s->ext.num_chunks & 63U)) - 1ULL;
+                  __atomic_fetch_or(&s->ext.dirty_bits[w], mask, __ATOMIC_RELEASE);
+               }
+               __atomic_store_n(&s->ext.has_dirty, 1U, __ATOMIC_RELEASE);
+               m->promo_ext_meta = &s->ext;
+               m->promo_slot_idx = i;
+               if (!m->in_shd_list) {
+                  m->shadow_next = g_shd_head;
+                  g_shd_head = m;
+                  m->in_shd_list = true;
+               }
+               mprotect(m->active_map, (size_t)m->active_map_size, PROT_READ);
+            }
+         }
+      } else {
+         for (struct thunk_mem_rec **pp = &g_shd_head; *pp; ) {
+            struct thunk_mem_rec *m = *pp;
+            if (m->promo_ext_meta == &s->ext) {
+               if (m->active_map)
+                  mprotect(m->active_map, (size_t)m->active_map_size, PROT_READ | PROT_WRITE);
+               m->promo_ext_meta = NULL;
+               m->promo_slot_idx = UINT32_MAX;
+               m->in_shd_list = false;
+               *pp = m->shadow_next;
+               m->shadow_next = NULL;
+            } else {
+               pp = &(*pp)->shadow_next;
+            }
+         }
+      }
+   }
+   pthread_rwlock_unlock(&g_shd_lock);
+   pthread_mutex_unlock(&dev->mem_lock);
+}
+
 static void th_shd_rearm_all(void) {
    pthread_rwlock_rdlock(&g_shd_lock);
    for (struct thunk_mem_rec *m = g_shd_head; m; m = m->shadow_next) {
-      if (!m->active_map || !m->shadow_base || m->info.shadow_ext_meta_off == 0)
+      if (!m->active_map)
          continue;
-      struct nvk_thunk_shadow_ext_meta *ext =
-         (struct nvk_thunk_shadow_ext_meta *)(m->shadow_base + m->info.shadow_ext_meta_off);
-      if (ext->magic != NVK_THUNK_SHADOW_META_MAGIC) continue;
+      struct nvk_thunk_shadow_ext_meta *ext = th_shd_get_ext(m);
+      if (!ext || ext->magic != NVK_THUNK_SHADOW_META_MAGIC) continue;
       if (__atomic_load_n(&ext->has_dirty, __ATOMIC_ACQUIRE) == 0) continue;
       /* Re-arm entire active client alias so subsequent CPU writes fault again */
       mprotect(m->active_map, (size_t)m->active_map_size, PROT_READ);
@@ -939,11 +1021,96 @@ static void thunk_send_ring_slot(struct thunk_device *dev, uint32_t slot,
    pthread_mutex_unlock(&sl->lock);
 }
 
+static bool thunk_cmd_tape_enabled(void) {
+   static int s_en = -1;
+   if (s_en < 0) {
+      const char *e = getenv("NVK_THUNK_NO_CMD_TAPE");
+      s_en = (e && e[0] == '1' && e[1] == '\0') ? 0 : 1;
+   }
+   return s_en != 0;
+}
+
+static void thunk_flush_cmd_tape(struct thunk_cmdbuf *cb) {
+   if (!cb || cb->tape_len == 0U)
+      return;
+   struct thunk_device *dev = cb->dev;
+   if (!dev->ring_slab || cb->ring_slot >= NVK_VKD_TOTAL_RING_SLOTS) {
+      cb->tape_len = 0U;
+      cb->tape_last_rec_off = 0U;
+      return;
+   }
+   struct thunk_device_ring_slot *sl = &dev->rings[cb->ring_slot];
+   pthread_mutex_lock(&sl->lock);
+   if (!nvk_vkd_ring_write_batch(sl->view, cb->tape_buf, cb->tape_len,
+                                 cb->tape_last_rec_off)) {
+      /* Fallback: replay individual records safely via RPC/ring */
+      uint32_t off = 0U;
+      while (off + sizeof(struct nvk_vkd_ring_rec) <= cb->tape_len) {
+         const struct nvk_vkd_ring_rec *rec =
+            (const struct nvk_vkd_ring_rec *)(cb->tape_buf + off);
+         if (rec->rec_size < sizeof(*rec) || off + rec->rec_size > cb->tape_len)
+            break;
+         if (!nvk_vkd_ring_write(sl->view, rec->opcode, rec + 1, rec->payload_len)) {
+            nvk_vkd_ring_wait_empty(sl->view);
+            uint8_t *rp = NULL; uint32_t rl = 0; int64_t rv = 0;
+            thunk_rpc_vk_call(dev->conn, rec->opcode, rec + 1, rec->payload_len, &rp, &rl, &rv);
+            free(rp);
+         }
+         off += rec->rec_size;
+      }
+   }
+   pthread_mutex_unlock(&sl->lock);
+   cb->tape_len = 0U;
+   cb->tape_last_rec_off = 0U;
+}
+
 static void thunk_send_cmd_ring(struct thunk_cmdbuf *cb, uint32_t op, const void *data, uint32_t len) {
+   if (thunk_cmd_tape_enabled() && cb->dev->ring_slab &&
+       cb->ring_slot < NVK_VKD_TOTAL_RING_SLOTS) {
+      uint32_t rec_size = (uint32_t)((sizeof(struct nvk_vkd_ring_rec) + len + 7U) & ~7U);
+      if (rec_size > 262144U) {
+         thunk_flush_cmd_tape(cb);
+         thunk_send_ring_slot(cb->dev, cb->ring_slot, op, data, len);
+         return;
+      }
+      if (cb->tape_len + rec_size > 262144U)
+         thunk_flush_cmd_tape(cb);
+      if (cb->tape_len + rec_size > cb->tape_cap) {
+         uint32_t ncap = cb->tape_cap ? cb->tape_cap * 2U : 65536U;
+         while (ncap < cb->tape_len + rec_size && ncap < 524288U)
+            ncap *= 2U;
+         if (ncap < cb->tape_len + rec_size)
+            ncap = cb->tape_len + rec_size;
+         uint8_t *nb = realloc(cb->tape_buf, ncap);
+         if (nb) {
+            cb->tape_buf = nb;
+            cb->tape_cap = ncap;
+         } else {
+            thunk_flush_cmd_tape(cb);
+            thunk_send_ring_slot(cb->dev, cb->ring_slot, op, data, len);
+            return;
+         }
+      }
+      struct nvk_vkd_ring_rec *rec =
+         (struct nvk_vkd_ring_rec *)(cb->tape_buf + cb->tape_len);
+      rec->opcode = op;
+      rec->payload_len = len;
+      rec->rec_size = rec_size;
+      rec->_pad = 0U;
+      if (len > 0 && data != NULL)
+         memcpy(rec + 1, data, len);
+      uint32_t pad = rec_size - (uint32_t)sizeof(*rec) - len;
+      if (pad > 0)
+         memset((uint8_t *)(rec + 1) + len, 0, pad);
+      cb->tape_last_rec_off = cb->tape_len;
+      cb->tape_len += rec_size;
+      return;
+   }
    thunk_send_ring_slot(cb->dev, cb->ring_slot, op, data, len);
 }
 
 static void thunk_drain_cmd_ring(struct thunk_cmdbuf *cb) {
+   thunk_flush_cmd_tape(cb);
    struct thunk_device *dev = cb->dev;
    if (!dev->ring_slab || cb->ring_slot >= NVK_VKD_TOTAL_RING_SLOTS) return;
    struct thunk_device_ring_slot *sl = &dev->rings[cb->ring_slot];
@@ -980,6 +1147,14 @@ static void thunk_drain_ring_slot(struct thunk_device *dev, uint32_t slot) {
 
 static void thunk_drain_ctrl_ring(struct thunk_device *dev) {
    thunk_drain_ring_slot(dev, NVK_VKD_CTRL_RING_SLOT);
+}
+
+static void thunk_drain_all_cmd_rings(struct thunk_device *dev) {
+   if (!dev->ring_slab) return;
+   for (uint32_t i = 0; i < NVK_VKD_CMD_RING_SLOTS; i++) {
+      if (__atomic_load_n(&dev->rings[i].pool_refs, __ATOMIC_ACQUIRE) > 0)
+         thunk_drain_ring_slot(dev, i);
+   }
 }
 
 /* ============================================================================
@@ -1359,6 +1534,16 @@ static VKAPI_ATTR void VKAPI_CALL thunk_vkDestroyDevice(
          thunk_drain_ring_slot(dev, i);
    }
    thunk_drain_ctrl_ring(dev);
+   pthread_mutex_lock(&dev->cache_lock);
+   struct thunk_cmdbuf *cur_cb = dev->cmdbufs_head;
+   dev->cmdbufs_head = NULL;
+   pthread_mutex_unlock(&dev->cache_lock);
+   while (cur_cb) {
+      struct thunk_cmdbuf *nxt = cur_cb->dev_next;
+      free(cur_cb->tape_buf);
+      free(cur_cb);
+      cur_cb = nxt;
+   }
    uint64_t r = dev->hdr.remote;
    uint8_t *rp = NULL; uint32_t rl = 0; int64_t rv = 0;
    thunk_rpc_vk_call(dev->conn, 0xFFFF0006U /* DESTROY_DEVICE */, &r, sizeof(r), &rp, &rl, &rv);
@@ -1466,6 +1651,19 @@ static VKAPI_ATTR void VKAPI_CALL thunk_vkDestroyCommandPool(
    struct thunk_device *dev = (struct thunk_device *)device;
    uint64_t pool_h = (uint64_t)commandPool;
    uint32_t slot = thunk_lookup_pool_slot(dev, pool_h);
+   pthread_mutex_lock(&dev->cache_lock);
+   for (struct thunk_cmdbuf *c = dev->cmdbufs_head; c; ) {
+      struct thunk_cmdbuf *nxt = c->dev_next;
+      if (c->pool_handle == pool_h) {
+         if (c->dev_prev) c->dev_prev->dev_next = c->dev_next;
+         else dev->cmdbufs_head = c->dev_next;
+         if (c->dev_next) c->dev_next->dev_prev = c->dev_prev;
+         free(c->tape_buf);
+         free(c);
+      }
+      c = nxt;
+   }
+   pthread_mutex_unlock(&dev->cache_lock);
    if (dev->ring_slab) {
       thunk_drain_ring_slot(dev, slot);
       struct nvk_vkd_bind_pool_req breq = { dev->hdr.remote, pool_h, slot, 0 };
@@ -1495,6 +1693,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkResetCommandPool(
    struct { uint64_t dev; uint64_t pool; uint32_t flags; uint32_t _p; } req = { dev->hdr.remote, (uint64_t)commandPool, flags, 0 };
    if (dev->ring_slab) {
       uint32_t slot = thunk_lookup_pool_slot(dev, (uint64_t)commandPool);
+      pthread_mutex_lock(&dev->cache_lock);
+      for (struct thunk_cmdbuf *c = dev->cmdbufs_head; c; c = c->dev_next) {
+         if (c->pool_handle == (uint64_t)commandPool) {
+            c->tape_len = 0U;
+            c->tape_last_rec_off = 0U;
+         }
+      }
+      pthread_mutex_unlock(&dev->cache_lock);
       thunk_send_ring_slot(dev, slot, 0xFFFF000AU /* RESET_CMD_POOL */, &req, sizeof(req));
       return VK_SUCCESS;
    }
@@ -1526,6 +1732,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkAllocateCommandBuffers(
       cb->dev = dev;
       cb->pool_handle = (uint64_t)pAllocateInfo->commandPool;
       cb->ring_slot = slot;
+      pthread_mutex_lock(&dev->cache_lock);
+      cb->dev_prev = NULL;
+      cb->dev_next = dev->cmdbufs_head;
+      if (dev->cmdbufs_head) dev->cmdbufs_head->dev_prev = cb;
+      dev->cmdbufs_head = cb;
+      pthread_mutex_unlock(&dev->cache_lock);
       pCommandBuffers[i] = (VkCommandBuffer)cb;
    }
    free(rp);
@@ -1546,7 +1758,15 @@ static VKAPI_ATTR void VKAPI_CALL thunk_vkFreeCommandBuffers(
       struct thunk_cmdbuf *cb = (struct thunk_cmdbuf *)pCommandBuffers[i];
       uint64_t h = cb ? cb->hdr.remote : 0;
       memcpy(req + 24 + i * 8, &h, 8);
-      free(cb);
+      if (cb) {
+         pthread_mutex_lock(&dev->cache_lock);
+         if (cb->dev_prev) cb->dev_prev->dev_next = cb->dev_next;
+         else dev->cmdbufs_head = cb->dev_next;
+         if (cb->dev_next) cb->dev_next->dev_prev = cb->dev_prev;
+         pthread_mutex_unlock(&dev->cache_lock);
+         free(cb->tape_buf);
+         free(cb);
+      }
    }
    uint8_t *rp = NULL; uint32_t rl = 0; int64_t rv = 0;
    thunk_rpc_vk_call(dev->conn, 0xFFFF000CU /* FREE_CMDBUFS */, req, (uint32_t)req_sz, &rp, &rl, &rv);
@@ -1558,6 +1778,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkEndCommandBuffer(VkCommandBuffer c
    uint64_t h = cb->hdr.remote;
    if (cb->dev->ring_slab) {
       thunk_send_cmd_ring(cb, 0xFFFF000DU /* END_CMDBUF */, &h, 8);
+      thunk_flush_cmd_tape(cb);
       return VK_SUCCESS;
    }
    uint8_t *rp = NULL; uint32_t rl = 0; int64_t rv = 0;
@@ -1571,6 +1792,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkResetCommandBuffer(VkCommandBuffer
    struct { uint64_t cb; uint32_t flags; uint32_t _p; } req = { cb->hdr.remote, flags, 0 };
    if (cb->dev->ring_slab) {
       thunk_send_cmd_ring(cb, 0xFFFF000EU /* RESET_CMDBUF */, &req, sizeof(req));
+      thunk_flush_cmd_tape(cb);
       return VK_SUCCESS;
    }
    uint8_t *rp = NULL; uint32_t rl = 0; int64_t rv = 0;
@@ -1613,11 +1835,13 @@ static void thunk_forget_memory_rec(struct thunk_device *dev, uint64_t mh) {
    }
    pthread_mutex_unlock(&dev->mem_lock);
    if (found) {
-      if (found->info.kind == NVK_THUNK_MEM_VRAM_SHADOW) {
+      if (found->in_shd_list) {
          pthread_rwlock_wrlock(&g_shd_lock);
          for (struct thunk_mem_rec **pp = &g_shd_head; *pp; pp = &(*pp)->shadow_next) {
             if (*pp == found) { *pp = found->shadow_next; break; }
          }
+         found->in_shd_list = false;
+         found->promo_ext_meta = NULL;
          pthread_rwlock_unlock(&g_shd_lock);
       }
       if (found->active_map) {
@@ -1737,6 +1961,7 @@ static VkResult thunk_map_memory_impl(struct thunk_device *dev, VkDeviceMemory m
             pthread_rwlock_wrlock(&g_shd_lock);
             m->shadow_next = g_shd_head;
             g_shd_head = m;
+            m->in_shd_list = true;
             pthread_rwlock_unlock(&g_shd_lock);
          }
       } else if (rfd >= 0) {
@@ -1779,6 +2004,8 @@ static VkResult thunk_map_memory_impl(struct thunk_device *dev, VkDeviceMemory m
    m->active_map = alias;
    m->active_map_size = m->info.size_B;
    m->active_is_placed = placed_addr != NULL;
+   if (m->info.kind == NVK_THUNK_MEM_GART)
+      dev->promo_epoch_seen = 0U;
    (void)map_sz;
    *ppData = (uint8_t *)alias + offset;
    pthread_mutex_unlock(&dev->mem_lock);
@@ -1815,6 +2042,16 @@ static void thunk_unmap_memory_impl(struct thunk_device *dev, VkDeviceMemory mem
    if (m && m->active_map) {
       if (m->info.kind == NVK_THUNK_MEM_BAR1)
          th_bar1_unregister_range((uintptr_t)m->active_map, (size_t)m->active_map_size);
+      if (m->promo_ext_meta && m->in_shd_list) {
+         pthread_rwlock_wrlock(&g_shd_lock);
+         for (struct thunk_mem_rec **pp = &g_shd_head; *pp; pp = &(*pp)->shadow_next) {
+            if (*pp == m) { *pp = m->shadow_next; break; }
+         }
+         m->in_shd_list = false;
+         m->promo_ext_meta = NULL;
+         pthread_rwlock_unlock(&g_shd_lock);
+         dev->promo_epoch_seen = 0U;
+      }
       if (reserve || m->active_is_placed)
          mmap(m->active_map, (size_t)m->active_map_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
       else
@@ -1845,13 +2082,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkQueueSubmit(
    struct thunk_queue *q = (struct thunk_queue *)queue;
    if (q->dev->bar1_mapped) __sync_synchronize();
    thunk_drain_ctrl_ring(q->dev);
+   thunk_sync_promotions(q->dev);
    th_shd_rearm_all();
    uint32_t slot_mask = 0;
    for (uint32_t i = 0; i < submitCount && pSubmits; i++) {
       for (uint32_t j = 0; j < pSubmits[i].commandBufferCount && pSubmits[i].pCommandBuffers; j++) {
          struct thunk_cmdbuf *cb = (struct thunk_cmdbuf *)pSubmits[i].pCommandBuffers[j];
-         if (cb && cb->ring_slot < NVK_VKD_CMD_RING_SLOTS)
-            slot_mask |= (1U << cb->ring_slot);
+         if (cb) {
+            thunk_flush_cmd_tape(cb);
+            if (cb->ring_slot < NVK_VKD_CMD_RING_SLOTS)
+               slot_mask |= (1U << cb->ring_slot);
+         }
       }
    }
    for (uint32_t i = 0; i < NVK_VKD_CMD_RING_SLOTS; i++) {
@@ -1892,13 +2133,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkQueueSubmit2(
    struct thunk_queue *q = (struct thunk_queue *)queue;
    if (q->dev->bar1_mapped) __sync_synchronize();
    thunk_drain_ctrl_ring(q->dev);
+   thunk_sync_promotions(q->dev);
    th_shd_rearm_all();
    uint32_t slot_mask = 0;
    for (uint32_t i = 0; i < submitCount && pSubmits; i++) {
       for (uint32_t j = 0; j < pSubmits[i].commandBufferInfoCount && pSubmits[i].pCommandBufferInfos; j++) {
          struct thunk_cmdbuf *cb = (struct thunk_cmdbuf *)pSubmits[i].pCommandBufferInfos[j].commandBuffer;
-         if (cb && cb->ring_slot < NVK_VKD_CMD_RING_SLOTS)
-            slot_mask |= (1U << cb->ring_slot);
+         if (cb) {
+            thunk_flush_cmd_tape(cb);
+            if (cb->ring_slot < NVK_VKD_CMD_RING_SLOTS)
+               slot_mask |= (1U << cb->ring_slot);
+         }
       }
    }
    for (uint32_t i = 0; i < NVK_VKD_CMD_RING_SLOTS; i++) {
@@ -2129,6 +2374,23 @@ static VKAPI_ATTR void VKAPI_CALL thunk_vkDestroySampler(
    free(rp);
 }
 
+static void thunk_hint_bda_va(struct thunk_device *dev, uint64_t va, uint32_t weight) {
+   if (!va || !dev->ring_slab)
+      return;
+   static _Thread_local uint64_t tl_last_mb;
+   static _Thread_local uint32_t tl_cnt;
+   uint64_t mb = va >> 20;
+   if (mb == tl_last_mb && (++tl_cnt & 7U) != 0U)
+      return;
+   tl_last_mb = mb;
+   struct thunk_device_ring_slot *sl = &dev->rings[NVK_VKD_CTRL_RING_SLOT];
+   if (pthread_mutex_trylock(&sl->lock) != 0)
+      return;
+   struct nvk_vkd_bda_hint_rec h = { .va = va, .weight = weight, ._pad = 0 };
+   (void)nvk_vkd_ring_write(sl->view, NVK_VKD_REC_HINT_BDA_VA, &h, sizeof(h));
+   pthread_mutex_unlock(&sl->lock);
+}
+
 static VKAPI_ATTR void VKAPI_CALL thunk_vkGetDescriptorEXT(
    VkDevice device, const VkDescriptorGetInfoEXT *pInfo, size_t dataSize, void *pDescriptor) {
    struct thunk_device *dev = (struct thunk_device *)device;
@@ -2204,6 +2466,7 @@ static VKAPI_ATTR void VKAPI_CALL thunk_vkGetDescriptorEXT(
       if (pInfo->data.pUniformBuffer && pInfo->data.pUniformBuffer->address) {
          addr = pInfo->data.pUniformBuffer->address;
          range = pInfo->data.pUniformBuffer->range;
+         thunk_hint_bda_va(dev, addr, 1U);
       }
       uint64_t align_b = dev->bridge.min_cbuf_alignment ? dev->bridge.min_cbuf_alignment : 64;
       addr &= ~(align_b - 1ULL);
@@ -2225,6 +2488,7 @@ static VKAPI_ATTR void VKAPI_CALL thunk_vkGetDescriptorEXT(
       if (pInfo->data.pStorageBuffer && pInfo->data.pStorageBuffer->address) {
          addr = pInfo->data.pStorageBuffer->address;
          range = pInfo->data.pStorageBuffer->range;
+         thunk_hint_bda_va(dev, addr, 2U);
       }
       uint64_t sa = dev->bridge.min_ssbo_alignment ? dev->bridge.min_ssbo_alignment : 16;
       uint64_t ba = dev->bridge.ssbo_bounds_check_alignment ? dev->bridge.ssbo_bounds_check_alignment : 4;
@@ -2236,6 +2500,7 @@ static VKAPI_ATTR void VKAPI_CALL thunk_vkGetDescriptorEXT(
    }
    case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
       uint64_t va = pInfo->data.accelerationStructure;
+      if (va) thunk_hint_bda_va(dev, va, 16U);
       if (dataSize >= 8) memcpy(pDescriptor, &va, 8);
       return;
    }
@@ -2732,6 +2997,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkCreateSwapchainKHR(
    sc->present_sem = resp->present_sem;
    sc->present_sem_id = resp->present_sem_id;
    sc->staging_size = resp->staging_size;
+   sc->packed_422 = (resp->wsi_flags & NVK_VKD_WSI_FLAG_PACK_422) != 0U;
+   sc->is_srgb = (resp->wsi_flags & NVK_VKD_WSI_FLAG_SRGB) != 0U;
    if (!sf->is_display)
       sc->mtl = nvk_thunk_metal_ctx_create(sf->ca_metal_layer);
    for (uint32_t i = 0; i < resp->image_count && i < NVK_VKD_WSI_MAX_IMAGES; i++) {
@@ -2855,8 +3122,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkQueuePresentKHR(
             while (sem_pool_read(q->dev, sc->present_sem_id) < seq && thunk_now_ns() < dl)
                nvk_vkd_cpu_pause();
          }
-         nvk_thunk_metal_blit_and_present(sc->mtl, sc->staging_cpus[img_idx], sc->mtl_bufs[img_idx],
-                                          sc->width, sc->height, sc->row_pitch);
+         nvk_thunk_metal_blit_and_present_ex(sc->mtl, sc->staging_cpus[img_idx], sc->mtl_bufs[img_idx],
+                                             sc->width, sc->height, sc->row_pitch,
+                                             sc->packed_422, sc->is_srgb);
       }
       if (pPresentInfo->pResults) pPresentInfo->pResults[i] = res;
       if (res != VK_SUCCESS && overall == VK_SUCCESS) overall = res;

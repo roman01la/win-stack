@@ -929,9 +929,15 @@ def main():
                         lines.append("      size_t pn = thunk_pack_pnext(b, s->geometry.instances.pNext, ol); uint64_t enc = pn;")
                         lines.append("      memcpy(b->data + base_off + offsetof(VkAccelerationStructureGeometryKHR, geometry.instances.pNext), &enc, 8);")
                         lines.append("   }")
+                    elif sn == "VkPhysicalDeviceLayeredApiVulkanPropertiesKHR" and mn == "properties":
+                        lines.append("   { VkPhysicalDeviceProperties2 *_p2 = (VkPhysicalDeviceProperties2 *)(b->data + base_off + offsetof(VkPhysicalDeviceLayeredApiVulkanPropertiesKHR, properties)); memset(_p2, 0, sizeof(*_p2)); _p2->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2; }")
                     elif not (mt in unions):
                         rt = real_struct(mt)
-                        lines.append(f"   thunk_pack_inline_{rt}(b, base_off + offsetof({sn}, {mn}), (const {rt} *)&s->{mn}, ol);")
+                        rt_stype = structs[rt]["stype"]
+                        if rt_stype:
+                            lines.append(f"   if ((uint32_t)s->{mn}.sType == (uint32_t){rt_stype}) {{ thunk_pack_inline_{rt}(b, base_off + offsetof({sn}, {mn}), (const {rt} *)&s->{mn}, ol); }} else {{ memset(b->data + base_off + offsetof({sn}, {mn}), 0, sizeof({rt})); }}")
+                        else:
+                            lines.append(f"   thunk_pack_inline_{rt}(b, base_off + offsetof({sn}, {mn}), (const {rt} *)&s->{mn}, ol);")
                 continue
             if m["ptr_depth"] == 1:
                 if mt == "char":
@@ -1126,7 +1132,7 @@ def main():
         if st and st not in seen_stypes:
             seen_stypes.add(st)
             st_lines.append(f"   case {st}: return thunk_pack_{sn}(b, (const {sn} *)pnext, ol);")
-    st_lines.append("   default: return 0;")
+    st_lines.append("   default: return thunk_pack_pnext(b, in->pNext, ol);")
     st_lines.append("   }")
     st_lines.append("}")
 
@@ -1386,6 +1392,8 @@ def main():
             elif first_ty == "VkQueue":
                 cl_lines.append("   struct thunk_conn *_conn = _q->dev->conn;")
             elif first_ty == "VkDevice":
+                if cname == "vkGetQueryPoolResults":
+                    cl_lines.append("   thunk_drain_all_cmd_rings(_dev);")
                 if cname not in NO_CTRL_DRAIN_CMDS:
                     cl_lines.append("   thunk_drain_ctrl_ring(_dev);")
                 cl_lines.append("   struct thunk_conn *_conn = _dev->conn;")
