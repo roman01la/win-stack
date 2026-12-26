@@ -22,6 +22,9 @@
 /vkd3d-cache/
 /vk-arm64-thunk/build/
 /vkd3d-arm64-offload/build/
+/nvngx/build/
+/ptxjit/bin/
+/ptxjit/verify_dlss_cubins
 **/__pycache__/
 *.cache
 *.cache.write
