@@ -144,7 +144,7 @@ def main():
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--limit", type=int, default=0, help="Compile at most N unique modules (0=all)")
     ap.add_argument("--jit-cmd", default=os.environ.get("NVK_PTXJIT_CMD",
-        "/Users/romanliutikov/.gemini/antigravity/scratch/win-stack/ptxjit/nvk-ptxjit"))
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "nvk-ptxjit")))
     ap.add_argument("--cache-dir", default=os.environ.get("NVK_CUBIN_CACHE_DIR",
         os.path.expanduser("~/.cache/mesa_shader_cache")))
     ap.add_argument("dlls", nargs="*")
