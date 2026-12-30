@@ -4,20 +4,25 @@
 
 Windows gaming, Wine/Sikarugir launcher scripts, and a Wine 11 builtin PE `nvcuda.dll` + macOS `x86_64` `nvcuda.so` CUDA shim for running DirectX 11/12, Vulkan, and CUDA workloads on an external **NVIDIA GeForce RTX 5070 (GB205)** eGPU over USB4/Thunderbolt on Apple Silicon macOS.
 
-This repository is part of a three-repo stack:
+This repository is part of a four-repo stack:
 
 - **[nvgpu-apple-kext](https://github.com/roman01la/nvgpu-apple-kext)** — `NVGPUDirect.kext`, GSP-RM bring-up, compute/engine drivers, and multi-process `nvgpu-brokerd` (zero-copy `shm` + `/tmp/nvgpu_rtx5070.sock`).
-- **[mesa-nvk-macos](https://github.com/roman01la/mesa-nvk-macos)** — macOS port of Mesa NVK + NAK producing Universal (`arm64` + `x86_64`) `libvulkan_nouveau.dylib`.
-- **win-stack** *(this repo)* — Non-destructive Wine/Sikarugir launchers, Windows `nvcuda.dll` shim, Rosetta 2 Vulkan probe, and DX11/DX12/CUDA verification tests.
+- **[nvidia-linux-icd](https://github.com/roman01la/nvidia-linux-icd)** — Hypervisor.framework ARM64 Linux micro-VM (`nv-vm`) running the official NVIDIA 620.85.02 ARM64 Linux Vulkan ICD + native ARM64 VKD3D-Proton 3.2 (default `NVK_BACKEND=nvidia-linux-d3d12`).
+- **[mesa-nvk-macos](https://github.com/roman01la/mesa-nvk-macos)** — macOS port of Mesa NVK + NAK producing Universal (`arm64` + `x86_64`) `libvulkan_nouveau.dylib` (`NVK_BACKEND=nvk`).
+- **win-stack** *(this repo)* — Non-destructive Wine/Sikarugir launchers, `d3d12-vm-proxy`, `vk-arm64-thunk`, `hags-shim`, `nvngx`, Windows `nvcuda.dll` shim, and DX11/DX12/CUDA verification tests.
 
 ## Contents
 
 | Path | Description |
 | --- | --- |
-| `sikarugir-rtx5070` | Non-destructive launcher targeting an existing Sikarugir `Steam.app` prefix without modifying the app bundle. Auto-starts/reuses `nvgpu-brokerd` and shuts it down cleanly via `SIGTERM`. |
+| `sikarugir-rtx5070` | Non-destructive launcher targeting an existing Sikarugir `Steam.app` prefix without modifying the app bundle. Auto-starts/reuses `nv-vm` (default) or `nvgpu-brokerd` and shuts it down cleanly via `SIGTERM`. |
 | `wine-rtx5070` | Minimal launcher for standalone Wine Staging (`prefix-rtx5070`). |
+| `rtx5070-env.sh`, `rtx5070_session.py` | Shared backend selector (`nvidia-linux-d3d12` default, `nvidia-linux`, `nvk`), Wine override configuration, and clean GSP-halt session supervisor. |
+| `d3d12-vm-proxy/` | Wine 11 builtin PE `d3d12.dll` / `d3d12core.dll` + macOS `x86_64` `d3d12core.so` proxy forwarding D3D12 over lock-free shared-memory rings, zero-IPC `sem_pool`, fast-lane RPC channels, deterministic query caches, and `YCoCg-422` Metal WSI to `nvidia-linux-icd`'s guest ARM64 VKD3D-Proton 3.2 server. |
+| `hags-shim/` | Wine `D3DKMTQueryAdapterInfo` (`KMTQAITYPE_WDDM_2_7_CAPS`) Hardware-Accelerated GPU Scheduling shim enabling DLSS 4 Frame Generation / Multi-Frame Generation options in Windows games. |
+| `nvngx/`, `ptxjit/` | Open-source NGX core loader (`nvngx.dll`) and CUDA `ptxas` `sm_120` JIT cubin cache tooling. |
 | `nvcuda-shim/` | Wine 11 builtin PE `nvcuda.dll` (`nvcuda=b`) + macOS `x86_64` `nvcuda.so` Unix-callout library linking `libnvgpu_compute.dylib` over zero-copy `shm` + `/tmp/nvgpu_rtx5070.sock` (no TCP RPC). |
-| `vk-arm64-thunk/` | Native `arm64` Vulkan host daemon (`nvk-vkd`) + thin `x86_64` ICD shim (`libvulkan_nouveau_thunk.dylib`) forwarding Vulkan calls over lock-free `MAP_SHARED` POSIX `shm` SPSC rings + zero-copy `CAMetalLayer` WSI + local descriptor packing. |
+| `vk-arm64-thunk/` | Native `arm64` Vulkan host daemon (`nvk-vkd`) + thin `x86_64` ICD shim (`libvulkan_nouveau_thunk.dylib`) forwarding Vulkan calls over lock-free `MAP_SHARED` POSIX `shm` SPSC rings + zero-copy `CAMetalLayer` WSI + local descriptor packing (also used by `NVK_BACKEND=nvidia-linux`). |
 | `vkd3d-arm64-offload/` | Native `arm64` `vkd3d-shader`/`dxil-spirv` compiler dylib (`libvkd3d_shader_arm64.dylib`) + Wine 11 builtin `vkd3d_arm64_bridge.dll`/`.so` + VKD3D-Proton 3.2 cross-build script moving DXBC/DXIL→SPIR-V compilation off Rosetta 2. |
 | `scripts/build-arm64-wineserver.sh` | Builds a native `arm64` `wineserver` for Wine Staging 11.23 with `WINESERVER_X86_64_CLIENTS=1` (backs up the original binary as `wineserver.x86_64`). |
 | `tests/` | Windows x64 test binaries (`dx11_rtx5070_test.c`, `dx12_rtx5070_test.c`, `cuda_rtx5070_test.c`). |
@@ -51,6 +56,9 @@ Third-party binaries, Wine prefixes, and proprietary files are intentionally exc
 ## Building
 
 ```bash
+# Build and install D3D12-in-VM proxy (d3d12.dll, d3d12core.dll, d3d12core.so -> d3d12-vm-dlls/)
+make -C d3d12-vm-proxy install
+
 # Build Wine builtin nvcuda.dll + x86_64-unix/nvcuda.so and install into sikarugir-rtx5070-dlls/
 make shim && make install-shim
 
@@ -82,11 +90,16 @@ The runner stages native DLLs next to a temporary copy of the test and logs thei
 ## Usage
 
 ```bash
-# Launch Sikarugir Steam on the RTX 5070
+# Launch Sikarugir Steam on the RTX 5070 (defaults to NVK_BACKEND=nvidia-linux-d3d12)
 ./sikarugir-rtx5070 --steam
 
 # Launch a specific Steam appid
-./sikarugir-rtx5070 --steam-app 2862860
+./sikarugir-rtx5070 --steam-app 1643320
+
+# Switch backends explicitly
+NVK_BACKEND=nvidia-linux-d3d12 ./sikarugir-rtx5070 tests/dx12_rtx5070_test.exe  # Default: NVIDIA 620.85.02 VM + native ARM64 VKD3D-Proton
+NVK_BACKEND=nvidia-linux       ./sikarugir-rtx5070 tests/dx12_rtx5070_test.exe  # NVIDIA 620.85.02 VM via Vulkan thunk
+NVK_BACKEND=nvk                ./sikarugir-rtx5070 tests/dx12_rtx5070_test.exe  # Open-source Mesa NVK + NAK
 
 # Run any Windows executable inside the Sikarugir prefix
 python3 tests/run_dx.py dx12 --launcher sikarugir-rtx5070
@@ -100,22 +113,25 @@ python3 tests/run_dx.py dx11
 
 | Variable | Default | Description |
 | --- | --- | --- |
+| `NVK_BACKEND` | `nvidia-linux-d3d12` | Backend selector: `nvidia-linux-d3d12` (default: official NVIDIA 620.85.02 ARM64 Linux VM + native ARM64 VKD3D-Proton 3.2), `nvidia-linux` (official NVIDIA VM via Vulkan thunk), or `nvk` (open-source Mesa NVK+NAK) |
 | `SIKARUGIR_APP` | `$HOME/Applications/Sikarugir/Steam.app` | Path to Sikarugir app bundle |
 | `WINEPREFIX` | `$SIKARUGIR_APP/Contents/SharedSupport/prefix` | Wine prefix path |
 | `NVGPU_ROOT` | `../nvgpu-apple-kext` | Path to `nvgpu-apple-kext` checkout |
+| `NV_VM_ROOT` | `../nvidia-linux-icd` | Path to `nvidia-linux-icd` checkout (`nv-vm`, `initrd_vkd.cpio`, `nv_vm_vkd.dtb`) |
 | `MESA_ROOT` | `../mesa-nvk-macos` | Path to `mesa-nvk-macos` checkout |
-| `BROKER_BIN` | `$NVGPU_ROOT/compute/build/nvgpu-brokerd` | Path to `nvgpu-brokerd` binary |
+| `NV_GLCACHE_FILE` | `~/.cache/nvidia-linux-icd/glcache.pack` | Persistent NVIDIA `GLCache` + `vkd3d-proton` shader cache pack used by `nvidia-linux-d3d12` / `nvidia-linux` |
+| `BROKER_BIN` | `$NVGPU_ROOT/compute/build/nvgpu-brokerd` | Path to `nvgpu-brokerd` binary (used by `NVK_BACKEND=nvk`) |
 | `NVK_ICD` | `$THUNK_ICD` (when thunk enabled) else `$NVK_REAL_ICD` | Vulkan ICD manifest path (explicit override disables auto-thunk) |
-| `NVK_USE_ARM64_THUNK` | auto (`1` when `nvk-vkd` & thunk ICD exist) | Route Vulkan + VKD3D-Proton shader compilation through native `arm64` `nvk-vkd`; set `0` to revert to direct `nouveau_devenv_icd.aarch64.json` + `nvk-shaderd` |
-| `NVGPU_DIRECT` | `0` | Opt-in in-process direct GPU mode: when `1` with `NVK_USE_ARM64_THUNK=1`, `nvk-vkd` boots and owns GSP-RM directly without spawning `nvgpu-brokerd` (incompatible with concurrent `nvcuda.so` broker clients) |
+| `NVK_USE_ARM64_THUNK` | `1` for `nvidia-linux*`, `0` for `nvk` | Route Vulkan through `nv-vm` / `nvk-vkd`; set `0` under `nvk` to use in-process `nouveau_devenv_icd.aarch64.json` + `nvk-shaderd` |
+| `NVGPU_DIRECT` | `0` | Opt-in in-process direct GPU mode for `nvk` thunk (`nvk-vkd` owns GSP-RM directly without `nvgpu-brokerd`) |
 | `NVK_NO_VKD3D_OFFLOAD` | unset | Set `1` to disable VKD3D-Proton DXBC/DXIL offload to `nvk-vkd` and compile locally in `x86_64` |
-| `DLL_ROOT` | `./sikarugir-rtx5070-dlls` | Root directory for Windows override DLLs |
-| `DXVK_NVAPI_ALLOW_OTHER_DRIVERS` | `1` | Allow DXVK-NVAPI on NVK |
-| `DXVK_NVAPI_GPU_ARCH` | `GB200` | Reported NVIDIA GPU architecture |
+| `DLL_ROOT` | `./d3d12-vm-dlls` (`nvidia-linux-d3d12`) or `./sikarugir-rtx5070-dlls` | Root directory for Windows override DLLs |
+| `DXVK_NVAPI_ALLOW_OTHER_DRIVERS` | `1` | Allow DXVK-NVAPI on NVK / VM backends |
+| `DXVK_NVAPI_GPU_ARCH` | `GB200` (`nvidia-linux*`) / `AD100` (`nvk`) | Reported NVIDIA GPU architecture |
 | `DXVK_NVAPI_DRIVER_VERSION` | `57283` | Reported driver version string |
 | `NVK_EXPERIMENTAL` | `dlss,dlss_backwards_compat` | Experimental NVK feature flags |
-| `NVGPU_REMOTE_BAR1` | enabled (`1`) | Remote 176 MiB WC BAR1 pool is enabled by default; set `0` (or `NVGPU_NO_BAR1=1`) to disable. An auxiliary client crash can reset the shared GPU. |
-| `STEAM_ENABLE_GPU` | unset | Steam runs with `-cef-disable-gpu` by default to save ~128 MiB of Apple DART GART; set `1` to re-enable CEF GPU acceleration. |
+| `NVGPU_REMOTE_BAR1` | enabled (`1`) | Remote 176 MiB WC BAR1 pool is enabled by default for `nvk`; set `0` (or `NVGPU_NO_BAR1=1`) to disable |
+| `STEAM_ENABLE_GPU` | unset | Steam runs with `-cef-disable-gpu` by default to save ~128 MiB of Apple DART GART; set `1` to re-enable CEF GPU acceleration |
 
 *(Note: `rtx5070-env.sh` appends `no_gpu_upload_heap` to `VKD3D_CONFIG` by default so small `GPU_UPLOAD_HEAP` support does not disable VKD3D-Proton `UPLOAD → BAR1` VRAM promotion.)*
 
