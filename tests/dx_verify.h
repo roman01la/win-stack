@@ -134,14 +134,14 @@ static int check_vulkan(UINT vendor, UINT device, LUID luid) {
         if (id.deviceLUIDValid && memcmp(&luid, id.deviceLUID, VK_LUID_SIZE)) continue;
         matches++;
         const char *bk = getenv("NVK_BACKEND");
-        int expect_nv = bk && strcmp(bk, "nvidia-linux") == 0;
+        int expect_nv = !bk || strncmp(bk, "nvidia-linux", 12) == 0;
         nvk = expect_nv ? (driver.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY)
                         : (driver.driverID == VK_DRIVER_ID_MESA_NVK);
     }
 done:
     if (destroy) destroy(instance, NULL);
     free(devices);
-    if (matches != 1 || !nvk) fprintf(stderr, "Could not match DXGI adapter to NVK in this process\n");
+    if (matches != 1 || !nvk) fprintf(stderr, "Could not match DXGI adapter to Vulkan driver in this process\n");
     return matches == 1 && nvk;
 }
 
@@ -150,9 +150,11 @@ static int check_backend(UINT vendor, UINT device, LUID luid, int dx12) {
         fprintf(stderr, "Wrong adapter, expected 10de:2f04\n");
         return 0;
     }
+    const char *bk = getenv("NVK_BACKEND");
+    const char *d3d12_marker = (bk && strcmp(bk, "nvidia-linux-d3d12") == 0) ? NULL : "vkd3d-proton";
     return check_module(L"dxgi.dll", "DXVK_LOG_LEVEL") && check_vulkan(vendor, device, luid) &&
            (dx12 ? (check_module(L"d3d12.dll", NULL) &&
-                    check_module(L"d3d12core.dll", "vkd3d-proton"))
+                    check_module(L"d3d12core.dll", d3d12_marker))
                  : check_module(L"d3d11.dll", "DXVK_LOG_LEVEL"));
 }
 #define CHECK_HR(call)                                                                             \
