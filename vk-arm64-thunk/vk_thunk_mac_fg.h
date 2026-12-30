@@ -32,16 +32,25 @@ struct nvk_thunk_mac_fg *nvk_thunk_mac_fg_create(void *mtl_device,
                                                  void *mtl_queue,
                                                  void *ca_metal_layer,
                                                  bool fps_log_enabled);
+/* Creates Mac-FG unconditionally (large textures are allocated lazily on first active frame). */
+struct nvk_thunk_mac_fg *nvk_thunk_mac_fg_create_always(void *mtl_device,
+                                                        void *mtl_queue,
+                                                        void *ca_metal_layer,
+                                                        bool fps_log_enabled);
+void nvk_thunk_mac_fg_idle(struct nvk_thunk_mac_fg *fg);
 void nvk_thunk_mac_fg_destroy(struct nvk_thunk_mac_fg *fg);
 
 /* Prepares history slot for frame T_n. Returns non-NULL MTLTexture* to unpack/blit
  * T_n into when Mac FG is active for this frame (including first warmup frame so
  * T_{n-1} is populated). Sets *out_emit_interp = true when a midpoint frame T_{n-0.5}
- * should be synthesized and dual-presented on finish. */
+ * should be synthesized and dual-presented on finish.
+ * auto_ceiling_hz: 0 when forced ON; display max refresh (e.g. 60/120) in AUTO mode
+ * for 90%/80% hysteresis bypass when base FPS already saturates the panel. */
 void *nvk_thunk_mac_fg_begin_frame(struct nvk_thunk_mac_fg *fg,
                                    uint32_t width, uint32_t height,
                                    uint32_t mtl_pixel_format,
                                    bool guest_fg_active,
+                                   uint32_t auto_ceiling_hz,
                                    bool *out_emit_interp);
 
 /* Finishes encoding cb0:

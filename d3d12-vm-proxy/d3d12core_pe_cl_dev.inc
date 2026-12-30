@@ -2472,12 +2472,74 @@ static volatile LONG64 g_fg_sleep_us = 0;
 static volatile LONG64 g_fg_last_log_us = 0;
 
 static void ll_fill_present_diag(struct px_device *d, struct d3d12_uop_metal_present_args *pa) {
+   typedef void (WINAPI *pfn_ngx_state_t)(unsigned int *, unsigned int *, unsigned int *, unsigned int *);
+   static int s_helper_checked = 0;
+   static int s_is_helper = 0;
+   static uint32_t s_poll_div = 0;
+   static int s_has_dlssg_mod = 0;
+   static pfn_ngx_state_t s_ngx_get_state = NULL;
+   static unsigned int s_prev_sr_seq = 0;
+   static unsigned int s_prev_fg_seq = 0;
+   static uint32_t s_sr_hold = 0;
+   static uint32_t s_fg_hold = 0;
+   static uint32_t s_fg_supp = 0;
+
+   if (!s_helper_checked) {
+      s_helper_checked = 1;
+      WCHAR exe_path[MAX_PATH];
+      DWORD len = GetModuleFileNameW(NULL, exe_path, MAX_PATH);
+      if (len > 0 && len < MAX_PATH) {
+         const WCHAR *base = exe_path;
+         for (const WCHAR *p = exe_path; *p; p++) {
+            if (*p == L'\\' || *p == L'/') base = p + 1;
+         }
+         if (_wcsicmp(base, L"steam.exe") == 0 ||
+             _wcsicmp(base, L"steamwebhelper.exe") == 0 ||
+             _wcsicmp(base, L"redprelauncher.exe") == 0 ||
+             _wcsicmp(base, L"crashreporter.exe") == 0 ||
+             _wcsicmp(base, L"redengineerrorreporter.exe") == 0 ||
+             _wcsicmp(base, L"crs-handler.exe") == 0) {
+            s_is_helper = 1;
+         }
+      }
+   }
+
+   uint64_t oob = (uint64_t)InterlockedCompareExchange64(&g_fg_oob_pres, 0, 0);
+   if ((s_poll_div++ & 15U) == 0U) {
+      if (!s_has_dlssg_mod &&
+          (GetModuleHandleW(L"nvngx_dlssg.dll") != NULL || GetModuleHandleW(L"sl.dlss_g.dll") != NULL)) {
+         s_has_dlssg_mod = 1;
+      }
+      if (!s_ngx_get_state) {
+         HMODULE m = GetModuleHandleW(L"_nvngx.dll");
+         if (!m) m = GetModuleHandleW(L"nvngx.dll");
+         if (m) s_ngx_get_state = (pfn_ngx_state_t)(void *)GetProcAddress(m, "NVGPU_NGX_GetState");
+      }
+      unsigned int nflags = 0, sr_seq = 0, fg_seq = 0, dims[4] = {0, 0, 0, 0};
+      if (s_ngx_get_state) {
+         s_ngx_get_state(&nflags, &sr_seq, &fg_seq, dims);
+         if (sr_seq != s_prev_sr_seq) { s_prev_sr_seq = sr_seq; s_sr_hold = 30U; }
+         else if (s_sr_hold > 0) s_sr_hold = (s_sr_hold > 16U) ? (s_sr_hold - 16U) : 0U;
+         if (fg_seq != s_prev_fg_seq) { s_prev_fg_seq = fg_seq; s_fg_hold = 30U; }
+         else if (s_fg_hold > 0) s_fg_hold = (s_fg_hold > 16U) ? (s_fg_hold - 16U) : 0U;
+      }
+      s_fg_supp = (s_has_dlssg_mod || (nflags & 1U) != 0U || oob > 0ULL) ? 1U : 0U;
+   }
+
+   uint32_t wflags = 0U;
+   if (s_fg_hold > 0U) wflags |= (1U << 0);  /* NVK_WSI_FLAG_GUEST_FG_ACTIVE */
+   if (s_fg_supp)      wflags |= (1U << 1);  /* NVK_WSI_FLAG_GUEST_FG_SUPPORTED */
+   if (s_sr_hold > 0U) wflags |= (1U << 2);  /* NVK_WSI_FLAG_DLSS_SR_ACTIVE */
+   if (s_is_helper)    wflags |= (1U << 3);  /* NVK_WSI_FLAG_HELPER_APP */
+
    pa->fg_sim_starts = (uint64_t)InterlockedCompareExchange64(&g_fg_sim_starts, 0, 0);
    pa->fg_pres_starts = (uint64_t)InterlockedCompareExchange64(&g_fg_pres_starts, 0, 0);
-   pa->fg_oob_pres = (uint64_t)InterlockedCompareExchange64(&g_fg_oob_pres, 0, 0);
+   pa->fg_oob_pres = oob;
    pa->fg_sleep_us = (uint64_t)InterlockedCompareExchange64(&g_fg_sleep_us, 0, 0);
    pa->fg_min_us = d ? d->ll_min_us : 0U;
    pa->fg_ll_mode = d ? (uint32_t)d->ll_mode : 0U;
+   pa->wsi_flags = wflags;
+   pa->_wsi_pad = 0U;
 }
 
 static void ll_on_present_complete(struct px_device *d, uint64_t present_seq) {

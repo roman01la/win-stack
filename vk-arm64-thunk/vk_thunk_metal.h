@@ -39,12 +39,23 @@ void nvk_thunk_metal_blit_and_present_ex(struct nvk_thunk_metal_ctx *ctx,
                                          uint32_t width, uint32_t height,
                                          uint32_t row_pitch,
                                          bool packed_422, bool is_srgb);
+#define NVK_WSI_FLAG_GUEST_FG_ACTIVE    (1U << 0)
+#define NVK_WSI_FLAG_GUEST_FG_SUPPORTED (1U << 1)
+#define NVK_WSI_FLAG_DLSS_SR_ACTIVE     (1U << 2)
+#define NVK_WSI_FLAG_HELPER_APP         (1U << 3)
+
 void nvk_thunk_metal_blit_and_present_mode(struct nvk_thunk_metal_ctx *ctx,
                                            void *cpu_ptr, void *cached_mtl_buf,
                                            uint32_t width, uint32_t height,
                                            uint32_t row_pitch,
                                            uint32_t packed_mode, bool is_srgb,
                                            bool guest_fg_active);
+void nvk_thunk_metal_blit_and_present_flags(struct nvk_thunk_metal_ctx *ctx,
+                                            void *cpu_ptr, void *cached_mtl_buf,
+                                            uint32_t width, uint32_t height,
+                                            uint32_t row_pitch,
+                                            uint32_t packed_mode, bool is_srgb,
+                                            uint32_t wsi_flags);
 
 #ifdef __cplusplus
 }

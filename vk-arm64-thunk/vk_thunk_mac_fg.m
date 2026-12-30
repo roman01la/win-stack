@@ -208,6 +208,7 @@ struct nvk_thunk_mac_fg {
    MTLPixelFormat              fmt;
    uint32_t                    curr_idx;
    uint32_t                    valid_frames;
+   bool                        ceiling_bypass;
    uint64_t                    last_frame_ns;
    uint64_t                    ema_dt_ns;
    /* Async dual-present pacing queue */
@@ -318,13 +319,10 @@ static inline void dispatch_2d(id<MTLComputeCommandEncoder> enc,
    [enc dispatchThreadgroups:gr threadsPerThreadgroup:tg];
 }
 
-struct nvk_thunk_mac_fg *nvk_thunk_mac_fg_create(void *mtl_device,
-                                                 void *mtl_queue,
-                                                 void *ca_metal_layer,
-                                                 bool fps_log_enabled) {
-   const char *e = getenv("NVGPU_MAC_FG");
-   if (!e || e[0] == '\0' || strcmp(e, "0") == 0)
-      return NULL;
+struct nvk_thunk_mac_fg *nvk_thunk_mac_fg_create_always(void *mtl_device,
+                                                        void *mtl_queue,
+                                                        void *ca_metal_layer,
+                                                        bool fps_log_enabled) {
    if (!mtl_device || !mtl_queue || !ca_metal_layer)
       return NULL;
    @autoreleasepool {
@@ -374,6 +372,23 @@ struct nvk_thunk_mac_fg *nvk_thunk_mac_fg_create(void *mtl_device,
    }
 }
 
+struct nvk_thunk_mac_fg *nvk_thunk_mac_fg_create(void *mtl_device,
+                                                 void *mtl_queue,
+                                                 void *ca_metal_layer,
+                                                 bool fps_log_enabled) {
+   const char *e = getenv("NVGPU_MAC_FG");
+   if (!e || e[0] == '\0' || strcmp(e, "0") == 0 || strcasecmp(e, "off") == 0)
+      return NULL;
+   return nvk_thunk_mac_fg_create_always(mtl_device, mtl_queue, ca_metal_layer, fps_log_enabled);
+}
+
+void nvk_thunk_mac_fg_idle(struct nvk_thunk_mac_fg *fg) {
+   if (!fg) return;
+   __atomic_add_fetch(&fg->pace_gen, 1ULL, __ATOMIC_ACQ_REL);
+   fg->valid_frames = 0;
+   fg->ceiling_bypass = false;
+}
+
 void nvk_thunk_mac_fg_destroy(struct nvk_thunk_mac_fg *fg) {
    if (!fg) return;
    __atomic_add_fetch(&fg->pace_gen, 1ULL, __ATOMIC_ACQ_REL);
@@ -403,6 +418,7 @@ void *nvk_thunk_mac_fg_begin_frame(struct nvk_thunk_mac_fg *fg,
                                    uint32_t width, uint32_t height,
                                    uint32_t mtl_pixel_format,
                                    bool guest_fg_active,
+                                   uint32_t auto_ceiling_hz,
                                    bool *out_emit_interp) {
    *out_emit_interp = false;
    if (!fg) return NULL;
@@ -412,21 +428,50 @@ void *nvk_thunk_mac_fg_begin_frame(struct nvk_thunk_mac_fg *fg,
    uint64_t now = mac_fg_now_ns();
    if (guest_fg_active) {
       fg->valid_frames = 0;
+      fg->ceiling_bypass = false;
       fg->last_frame_ns = now;
       fg->log_in_frames++;
       fg->log_out_frames++;
       fg->log_bypasses++;
       goto maybe_log;
    }
-   if (!mac_fg_ensure_tex(fg, width, height, (MTLPixelFormat)mtl_pixel_format))
-      return NULL;
 
    uint64_t dt_ns = (fg->last_frame_ns > 0 && now > fg->last_frame_ns) ? (now - fg->last_frame_ns) : 0;
    fg->last_frame_ns = now;
    if (dt_ns >= 4000000ULL && dt_ns <= 50000000ULL) {
-      if (fg->valid_frames == 0) fg->ema_dt_ns = dt_ns;
+      if (fg->valid_frames == 0 && fg->ema_dt_ns == 0) fg->ema_dt_ns = dt_ns;
+      else if (fg->ema_dt_ns == 0) fg->ema_dt_ns = dt_ns;
       else fg->ema_dt_ns = (fg->ema_dt_ns * 3ULL + dt_ns) / 4ULL;
    }
+   if (auto_ceiling_hz >= 48U) {
+      if (dt_ns > 42000000ULL) {
+         fg->valid_frames = 0;
+         fg->log_in_frames++;
+         fg->log_out_frames++;
+         fg->log_bypasses++;
+         goto maybe_log;
+      }
+      if (fg->ema_dt_ns > 0) {
+         double ema_fps = 1e9 / (double)fg->ema_dt_ns;
+         if (!fg->ceiling_bypass && ema_fps >= (double)auto_ceiling_hz * 0.90)
+            fg->ceiling_bypass = true;
+         else if (fg->ceiling_bypass && ema_fps <= (double)auto_ceiling_hz * 0.80)
+            fg->ceiling_bypass = false;
+      }
+      if (fg->ceiling_bypass) {
+         fg->valid_frames = 0;
+         fg->log_in_frames++;
+         fg->log_out_frames++;
+         fg->log_bypasses++;
+         goto maybe_log;
+      }
+   } else {
+      fg->ceiling_bypass = false;
+   }
+
+   if (!mac_fg_ensure_tex(fg, width, height, (MTLPixelFormat)mtl_pixel_format))
+      return NULL;
+
    bool dt_ok = (dt_ns >= 4000000ULL && dt_ns <= 50000000ULL);
    fg->curr_idx ^= 1U;
    *out_emit_interp = (fg->valid_frames >= 1U && dt_ok);
@@ -439,12 +484,13 @@ maybe_log:
       uint64_t el = now - fg->log_start_ns;
       if (el >= 2000000000ULL && fg->log_in_frames > 0) {
          double dt_s = (double)el * 1e-9;
-         fprintf(stderr, "[mac-fg] %ux%u: %.2f in_FPS -> %.2f out_FPS (ema_dt=%.2f ms, guest_fg_bypass=%d)\n",
+         fprintf(stderr, "[mac-fg] %ux%u: %.2f in_FPS -> %.2f out_FPS (ema_dt=%.2f ms, guest_fg_bypass=%d, ceil=%u)\n",
                  width, height,
                  (double)fg->log_in_frames / dt_s,
                  (double)fg->log_out_frames / dt_s,
                  (double)fg->ema_dt_ns * 1e-6,
-                 fg->log_bypasses > 0 ? 1 : 0);
+                 fg->log_bypasses > 0 ? 1 : 0,
+                 auto_ceiling_hz);
          fflush(stderr);
          fg->log_start_ns = now;
          fg->log_in_frames = 0;
@@ -452,7 +498,8 @@ maybe_log:
          fg->log_bypasses = 0;
       }
    }
-   if (guest_fg_active) return NULL;
+   if (guest_fg_active || fg->ceiling_bypass || (auto_ceiling_hz >= 48U && dt_ns > 42000000ULL))
+      return NULL;
    return (void *)fg->histTex[fg->curr_idx];
 }
 

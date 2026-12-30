@@ -47,9 +47,15 @@ struct nvk_thunk_hud;
 
 /* Returns NULL immediately when NV_HUD is unset or "0". */
 struct nvk_thunk_hud *nvk_thunk_hud_create(void *mtl_device);
+/* Create HUD with explicit mode string ("1", "tl", "tr", "bl", "br"). */
+struct nvk_thunk_hud *nvk_thunk_hud_create_with_mode(void *mtl_device, const char *mode_str);
 void                  nvk_thunk_hud_set_source(struct nvk_thunk_hud *hud,
                                                volatile void *gpu_shm_ptr,
                                                const char *api_name);
+void                  nvk_thunk_hud_set_mode(struct nvk_thunk_hud *hud,
+                                             bool enabled, const char *corner_str);
+void                  nvk_thunk_hud_set_tags(struct nvk_thunk_hud *hud,
+                                             const char *tags);
 void                  nvk_thunk_hud_destroy(struct nvk_thunk_hud *hud);
 
 /* Lock-free ~15 ns per-frame timestamp capture on the present thread. */

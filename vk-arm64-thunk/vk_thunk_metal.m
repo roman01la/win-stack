@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -101,6 +102,23 @@ struct thunk_buf_slot {
    uint64_t       last_use;
 };
 
+struct thunk_screen_info {
+   volatile uint32_t ref;
+   volatile uint32_t backing_scale_x100;
+   volatile uint32_t backing_w;
+   volatile uint32_t backing_h;
+   volatile uint32_t max_hz;
+};
+
+static inline void thunk_sinfo_retain(struct thunk_screen_info *s) {
+   if (s) __atomic_add_fetch(&s->ref, 1U, __ATOMIC_RELAXED);
+}
+
+static inline void thunk_sinfo_release(struct thunk_screen_info *s) {
+   if (s && __atomic_sub_fetch(&s->ref, 1U, __ATOMIC_ACQ_REL) == 0U)
+      free(s);
+}
+
 struct nvk_thunk_metal_ctx {
    CAMetalLayer              *layer;
    id<MTLDevice>              device;
@@ -125,11 +143,13 @@ struct nvk_thunk_metal_ctx {
    /* WS4 decode options */
    bool                       bilateral_chroma;
    /* WS5 MetalFX SpatialScaler + CAS state */
-   int                        mfx_mode;       /* 0=off, 1=auto Retina, 2=scale, 3=explicit WxH */
+   int                        mfx_mode;       /* 0=off, 1=auto Retina, 2=scale, 3=explicit WxH, 4=dlss-only */
    float                      mfx_scale;
    uint32_t                   mfx_req_w;
    uint32_t                   mfx_req_h;
+   bool                       cas_auto;
    float                      mfx_cas_strength;
+   bool                       mfx_resized_layer;
    bool                       mfx_logged;
    id<MTLFXSpatialScaler>     mfx_scaler;
    id<MTLTexture>             mfx_src_tex;
@@ -138,6 +158,23 @@ struct nvk_thunk_metal_ctx {
    uint32_t                   mfx_out_w, mfx_out_h;
    MTLPixelFormat             mfx_fmt;
    bool                       mfx_use_hdr;
+   /* Live settings policies (env overrides lock individual keys) */
+   int                        fg_policy;      /* 0=off, 1=auto (non-DLSS-FG), 2=on */
+   bool                       hud_enabled;
+   char                       hud_corner[16];
+   bool                       upscale_env_locked;
+   bool                       cas_env_locked;
+   bool                       fg_env_locked;
+   bool                       hud_env_locked;
+   char                       cfg_path[512];
+   uint64_t                   cfg_last_check_ns;
+   int64_t                    cfg_mtime_sec;
+   int64_t                    cfg_mtime_nsec;
+   bool                       cfg_exists;
+   /* Stored HUD source for lazy enablement */
+   volatile void             *hud_shm;
+   char                       api_name[24];
+   char                       last_hud_tags[40];
    /* FPS logging */
    bool                       fps_log_enabled;
    uint64_t                   fps_win_start_ns;
@@ -147,8 +184,10 @@ struct nvk_thunk_metal_ctx {
    struct nvk_thunk_mac_fg   *mac_fg;
    os_unfair_lock             out_lock;
    /* Fullscreen Cocoa window/view sync state */
+   struct thunk_screen_info  *sinfo;
    uint32_t                   last_sync_w;
    uint32_t                   last_sync_h;
+   uint32_t                   last_screen_epoch;
    uint32_t                   fs_sync_countdown;
    uint64_t                   present_seq;
 };
@@ -375,35 +414,63 @@ static void thunk_metal_release_mfx(struct nvk_thunk_metal_ctx *ctx) {
    ctx->mfx_in_w = ctx->mfx_in_h = ctx->mfx_out_w = ctx->mfx_out_h = 0;
 }
 
-static float thunk_display_backing_scale(void) {
+static void thunk_init_screen_info(struct thunk_screen_info *sinfo) {
+   uint32_t bw = 0, bh = 0, sc_x100 = 100U, hz = 120U;
    CGDisplayModeRef dm = CGDisplayCopyDisplayMode(CGMainDisplayID());
-   float scale = 1.0f;
    if (dm) {
       size_t pw = CGDisplayModeGetPixelWidth(dm);
+      size_t ph = CGDisplayModeGetHeight(dm);
       size_t lw = CGDisplayModeGetWidth(dm);
+      double rr = CGDisplayModeGetRefreshRate(dm);
+      bw = (uint32_t)pw;
+      bh = (uint32_t)ph;
       if (lw > 0 && pw > lw) {
-         scale = (float)pw / (float)lw;
+         float sc = (float)pw / (float)lw;
+         if (sc < 1.0f) sc = 1.0f;
+         if (sc > 2.0f) sc = 2.0f;
+         sc_x100 = (uint32_t)lrintf(sc * 100.0f);
       }
+      if (rr >= 24.0) hz = (uint32_t)lrint(rr);
       CGDisplayModeRelease(dm);
    }
-   if (scale < 1.0f) scale = 1.0f;
-   if (scale > 2.0f) scale = 2.0f;
-   return scale;
+   __atomic_store_n(&sinfo->backing_scale_x100, sc_x100, __ATOMIC_RELAXED);
+   __atomic_store_n(&sinfo->backing_w, bw, __ATOMIC_RELAXED);
+   __atomic_store_n(&sinfo->backing_h, bh, __ATOMIC_RELAXED);
+   __atomic_store_n(&sinfo->max_hz, hz, __ATOMIC_RELAXED);
 }
 
 static bool thunk_metal_ensure_mfx(struct nvk_thunk_metal_ctx *ctx,
                                    uint32_t in_w, uint32_t in_h,
                                    MTLPixelFormat fmt, bool want_hdr,
+                                   uint32_t wsi_flags,
                                    uint32_t *out_w, uint32_t *out_h) {
-   if (ctx->mfx_mode == 0 || !ctx->device)
+   bool is_helper = (wsi_flags & NVK_WSI_FLAG_HELPER_APP) != 0 || in_w < 640U || in_h < 360U;
+   bool dlss_sr = (wsi_flags & NVK_WSI_FLAG_DLSS_SR_ACTIVE) != 0;
+   bool mode_ok = (ctx->mfx_mode != 0) && !is_helper && ctx->device != nil &&
+                  (ctx->mfx_mode != 4 || dlss_sr);
+   if (!mode_ok) {
+      if (ctx->mfx_resized_layer) {
+         ctx->layer.drawableSize = CGSizeMake(in_w, in_h);
+         ctx->mfx_resized_layer = false;
+      }
       return false;
+   }
 
    uint32_t tw = in_w, th = in_h;
-   if (ctx->mfx_mode == 1) {
-      float sc = thunk_display_backing_scale();
-      if (sc <= 1.01f) sc = 2.0f;
-      tw = (uint32_t)lrintf((float)in_w * sc);
-      th = (uint32_t)lrintf((float)in_h * sc);
+   if (ctx->mfx_mode == 1 || ctx->mfx_mode == 4) {
+      float bscale = ctx->sinfo
+         ? ((float)__atomic_load_n(&ctx->sinfo->backing_scale_x100, __ATOMIC_RELAXED) * 0.01f)
+         : 1.0f;
+      if (bscale < 1.0f) bscale = 1.0f;
+      if (bscale > 2.0f) bscale = 2.0f;
+      CGSize lbs = ctx->layer.bounds.size;
+      if (lbs.width >= 64.0 && lbs.height >= 64.0) {
+         tw = (uint32_t)lrintf((float)lbs.width * bscale);
+         th = (uint32_t)lrintf((float)lbs.height * bscale);
+      } else if (ctx->sinfo) {
+         tw = __atomic_load_n(&ctx->sinfo->backing_w, __ATOMIC_RELAXED);
+         th = __atomic_load_n(&ctx->sinfo->backing_h, __ATOMIC_RELAXED);
+      }
    } else if (ctx->mfx_mode == 2) {
       tw = (uint32_t)lrintf((float)in_w * ctx->mfx_scale);
       th = (uint32_t)lrintf((float)in_h * ctx->mfx_scale);
@@ -416,8 +483,13 @@ static bool thunk_metal_ensure_mfx(struct nvk_thunk_metal_ctx *ctx,
    if (th > 2400U) { tw = (uint32_t)((uint64_t)tw * 2400ULL / th); th = 2400U; }
    tw &= ~1U;
    th &= ~1U;
-   if (tw <= in_w && th <= in_h)
+   if (tw <= in_w + 16U && th <= in_h + 16U) {
+      if (ctx->mfx_resized_layer) {
+         ctx->layer.drawableSize = CGSizeMake(in_w, in_h);
+         ctx->mfx_resized_layer = false;
+      }
       return false;
+   }
 
    if (![MTLFXSpatialScalerDescriptor supportsDevice:ctx->device])
       return false;
@@ -462,19 +534,28 @@ static bool thunk_metal_ensure_mfx(struct nvk_thunk_metal_ctx *ctx,
                in_w, in_h, tw, th, (unsigned long)fmt);
          thunk_metal_release_mfx(ctx);
          ctx->mfx_mode = 0;
+         if (ctx->mfx_resized_layer) {
+            ctx->layer.drawableSize = CGSizeMake(in_w, in_h);
+            ctx->mfx_resized_layer = false;
+         }
          return false;
       }
       ctx->mfx_in_w = in_w; ctx->mfx_in_h = in_h;
       ctx->mfx_out_w = tw;  ctx->mfx_out_h = th;
       ctx->mfx_fmt = fmt;   ctx->mfx_use_hdr = use_hdr;
-      /* Update ONLY drawableSize (never contentsScale!) so Wine mouse coords stay exact! */
+      ctx->mfx_logged = false;
+   }
+   /* Update ONLY drawableSize (never contentsScale!) so Wine mouse coords stay exact! */
+   CGSize cur_ds = ctx->layer.drawableSize;
+   if (fabs(cur_ds.width - (CGFloat)tw) > 0.5 || fabs(cur_ds.height - (CGFloat)th) > 0.5)
       ctx->layer.drawableSize = CGSizeMake(tw, th);
-      if (!ctx->mfx_logged) {
-         ctx->mfx_logged = true;
-         fprintf(stderr, "[thunk-metal] MetalFX SpatialScaler ENABLED: %ux%u -> %ux%u (fmt=%lu hdr=%d cas=%.2f)\n",
-                 in_w, in_h, tw, th, (unsigned long)fmt, use_hdr ? 1 : 0, ctx->mfx_cas_strength);
-         fflush(stderr);
-      }
+   ctx->mfx_resized_layer = true;
+   if (!ctx->mfx_logged) {
+      ctx->mfx_logged = true;
+      fprintf(stderr, "[thunk-metal] MetalFX SpatialScaler ACTIVE: %ux%u -> %ux%u (mode=%d fmt=%lu hdr=%d cas=%s%.2f)\n",
+              in_w, in_h, tw, th, ctx->mfx_mode, (unsigned long)fmt, use_hdr ? 1 : 0,
+              ctx->cas_auto ? "auto:" : "", ctx->mfx_cas_strength);
+      fflush(stderr);
    }
    *out_w = tw;
    *out_h = th;
@@ -527,8 +608,29 @@ uint64_t nvk_thunk_metal_get_hwnd(const void *ca_metal_layer) {
 }
 
 static volatile uint32_t g_fs_sync_inflight = 0;
+static volatile uint32_t g_fs_screen_epoch = 1U;
+
+static void thunk_metal_ensure_screen_observers(void) {
+   static dispatch_once_t once;
+   dispatch_once(&once, ^{
+      NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+      [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                      object:nil
+                       queue:nil
+                  usingBlock:^(__unused NSNotification *n) {
+         __atomic_add_fetch(&g_fs_screen_epoch, 1U, __ATOMIC_RELEASE);
+      }];
+      [nc addObserverForName:NSApplicationDidBecomeActiveNotification
+                      object:nil
+                       queue:nil
+                  usingBlock:^(__unused NSNotification *n) {
+         __atomic_add_fetch(&g_fs_screen_epoch, 1U, __ATOMIC_RELEASE);
+      }];
+   });
+}
 
 static void thunk_metal_schedule_fullscreen_sync(CAMetalLayer *layer,
+                                                 struct thunk_screen_info *sinfo,
                                                  uint32_t sc_w, uint32_t sc_h,
                                                  bool throttle) {
    if (!layer) return;
@@ -537,12 +639,30 @@ static void thunk_metal_schedule_fullscreen_sync(CAMetalLayer *layer,
          return;
    }
    CAMetalLayer *retained = [layer retain];
+   thunk_sinfo_retain(sinfo);
    dispatch_async(dispatch_get_main_queue(), ^{
       @autoreleasepool {
          id del = retained.delegate;
          NSView *metalView = (del && [del isKindOfClass:[NSView class]]) ? (NSView *)del : nil;
          NSWindow *win = metalView ? [metalView window] : nil;
-         NSScreen *scr = win ? ([win screen] ?: [NSScreen mainScreen]) : nil;
+         NSScreen *scr = win ? ([win screen] ?: [NSScreen mainScreen]) : [NSScreen mainScreen];
+         if (sinfo && scr) {
+            CGFloat bsc = [scr backingScaleFactor];
+            if (bsc < 1.0) bsc = 1.0;
+            if (bsc > 2.0) bsc = 2.0;
+            NSRect sf0 = [scr frame];
+            uint32_t bw = (uint32_t)lrint(sf0.size.width * bsc);
+            uint32_t bh = (uint32_t)lrint(sf0.size.height * bsc);
+            uint32_t hz = 60U;
+            if (@available(macOS 12.0, *)) {
+               NSInteger mhz = [scr maximumFramesPerSecond];
+               if (mhz >= 24 && mhz <= 480) hz = (uint32_t)mhz;
+            }
+            __atomic_store_n(&sinfo->backing_scale_x100, (uint32_t)lrint(bsc * 100.0), __ATOMIC_RELAXED);
+            __atomic_store_n(&sinfo->backing_w, bw, __ATOMIC_RELAXED);
+            __atomic_store_n(&sinfo->backing_h, bh, __ATOMIC_RELAXED);
+            __atomic_store_n(&sinfo->max_hz, hz, __ATOMIC_RELAXED);
+         }
          if (win && scr &&
              ([win styleMask] & NSWindowStyleMaskTitled) == 0 &&
              [win parentWindow] == nil) {
@@ -580,6 +700,7 @@ static void thunk_metal_schedule_fullscreen_sync(CAMetalLayer *layer,
          }
          [retained release];
       }
+      thunk_sinfo_release(sinfo);
       if (throttle)
          __atomic_store_n(&g_fs_sync_inflight, 0U, __ATOMIC_RELEASE);
    });
@@ -625,7 +746,7 @@ VkResult nvk_thunk_metal_layer_configure(const void *ca_metal_layer,
       layer.opaque = opaque;
       layer.displaySyncEnabled = !immediate;
       layer.framebufferOnly = NO;
-      thunk_metal_schedule_fullscreen_sync(layer, width, height, false);
+      thunk_metal_schedule_fullscreen_sync(layer, NULL, width, height, false);
       return VK_SUCCESS;
    }
 }
@@ -636,38 +757,204 @@ void nvk_thunk_metal_set_hdr_metadata(const void *ca_metal_layer,
    (void)meta;
 }
 
+static void thunk_parse_upscale_value(struct nvk_thunk_metal_ctx *ctx, const char *val) {
+   if (!val || !val[0] || strcasecmp(val, "auto") == 0) {
+      ctx->mfx_mode = 1;
+   } else if (strcmp(val, "0") == 0 || strcasecmp(val, "off") == 0 || strcasecmp(val, "false") == 0) {
+      ctx->mfx_mode = 0;
+   } else if (strcasecmp(val, "dlss") == 0) {
+      ctx->mfx_mode = 4;
+   } else if (strcasecmp(val, "2x") == 0) {
+      ctx->mfx_mode = 2;
+      ctx->mfx_scale = 2.0f;
+   } else {
+      uint32_t rw = 0, rh = 0;
+      if (sscanf(val, "%ux%u", &rw, &rh) == 2 && rw >= 640U && rh >= 360U) {
+         ctx->mfx_mode = 3;
+         ctx->mfx_req_w = rw;
+         ctx->mfx_req_h = rh;
+      } else {
+         float sc = strtof(val, NULL);
+         if (sc > 1.05f && sc <= 4.0f) {
+            ctx->mfx_mode = 2;
+            ctx->mfx_scale = sc;
+         } else {
+            ctx->mfx_mode = 1;
+         }
+      }
+   }
+}
+
+static void thunk_parse_cas_value(struct nvk_thunk_metal_ctx *ctx, const char *val) {
+   if (!val || !val[0] || strcasecmp(val, "auto") == 0) {
+      ctx->cas_auto = true;
+      ctx->mfx_cas_strength = 0.45f;
+   } else {
+      ctx->cas_auto = false;
+      ctx->mfx_cas_strength = fmaxf(0.0f, fminf(1.0f, strtof(val, NULL)));
+   }
+}
+
+static void thunk_parse_fg_value(struct nvk_thunk_metal_ctx *ctx, const char *val) {
+   if (!val || !val[0] || strcasecmp(val, "auto") == 0) {
+      ctx->fg_policy = 1;
+   } else if (strcmp(val, "0") == 0 || strcasecmp(val, "off") == 0 || strcasecmp(val, "false") == 0) {
+      ctx->fg_policy = 0;
+   } else {
+      ctx->fg_policy = 2;
+   }
+}
+
+static void thunk_parse_hud_value(struct nvk_thunk_metal_ctx *ctx, const char *val) {
+   if (!val || !val[0] || strcmp(val, "0") == 0 || strcasecmp(val, "off") == 0 || strcasecmp(val, "false") == 0) {
+      ctx->hud_enabled = false;
+   } else {
+      ctx->hud_enabled = true;
+      strlcpy(ctx->hud_corner, val, sizeof(ctx->hud_corner));
+   }
+}
+
+static void thunk_apply_hud_state(struct nvk_thunk_metal_ctx *ctx) {
+   if (ctx->hud_enabled) {
+      if (!ctx->hud && ctx->device) {
+         ctx->hud = nvk_thunk_hud_create_with_mode((void *)ctx->device,
+                                                   ctx->hud_corner[0] ? ctx->hud_corner : "tl");
+         if (ctx->hud)
+            nvk_thunk_hud_set_source(ctx->hud, ctx->hud_shm, ctx->api_name[0] ? ctx->api_name : "D3D12");
+      } else if (ctx->hud) {
+         nvk_thunk_hud_set_mode(ctx->hud, true, ctx->hud_corner[0] ? ctx->hud_corner : "tl");
+      }
+   } else if (ctx->hud) {
+      nvk_thunk_hud_set_mode(ctx->hud, false, NULL);
+   }
+}
+
+static void thunk_reload_settings_if_needed(struct nvk_thunk_metal_ctx *ctx, uint64_t now_ns, bool force) {
+   if (ctx->upscale_env_locked && ctx->cas_env_locked && ctx->fg_env_locked && ctx->hud_env_locked)
+      return;
+   if (!ctx->cfg_path[0])
+      return;
+   if (!force && (now_ns - ctx->cfg_last_check_ns) < 500000000ULL)
+      return;
+   ctx->cfg_last_check_ns = now_ns;
+
+   struct stat st;
+   if (stat(ctx->cfg_path, &st) != 0) {
+      if (!force && !ctx->cfg_exists)
+         return;
+      ctx->cfg_exists = false;
+      ctx->cfg_mtime_sec = 0;
+      ctx->cfg_mtime_nsec = 0;
+      if (!ctx->upscale_env_locked) thunk_parse_upscale_value(ctx, "auto");
+      if (!ctx->cas_env_locked)     thunk_parse_cas_value(ctx, "auto");
+      if (!ctx->fg_env_locked)      thunk_parse_fg_value(ctx, "auto");
+      if (!ctx->hud_env_locked) {
+         thunk_parse_hud_value(ctx, "off");
+         thunk_apply_hud_state(ctx);
+      }
+      return;
+   }
+   if (!force && ctx->cfg_exists &&
+       st.st_mtimespec.tv_sec == ctx->cfg_mtime_sec &&
+       st.st_mtimespec.tv_nsec == ctx->cfg_mtime_nsec)
+      return;
+   ctx->cfg_exists = true;
+   ctx->cfg_mtime_sec = st.st_mtimespec.tv_sec;
+   ctx->cfg_mtime_nsec = st.st_mtimespec.tv_nsec;
+
+   /* Start from defaults for unlocked keys so removed lines revert cleanly */
+   if (!ctx->upscale_env_locked) thunk_parse_upscale_value(ctx, "auto");
+   if (!ctx->cas_env_locked)     thunk_parse_cas_value(ctx, "auto");
+   if (!ctx->fg_env_locked)      thunk_parse_fg_value(ctx, "auto");
+   if (!ctx->hud_env_locked)     thunk_parse_hud_value(ctx, "off");
+
+   FILE *fp = fopen(ctx->cfg_path, "r");
+   if (fp) {
+      char line[256];
+      while (fgets(line, sizeof(line), fp)) {
+         char *p = line;
+         while (*p == ' ' || *p == '\t') p++;
+         if (*p == '#' || *p == '\n' || *p == '\r' || *p == '\0') continue;
+         char *eq = strchr(p, '=');
+         if (!eq) continue;
+         *eq = '\0';
+         char *k = p;
+         char *ke = eq - 1;
+         while (ke >= k && (*ke == ' ' || *ke == '\t')) *ke-- = '\0';
+         char *v = eq + 1;
+         while (*v == ' ' || *v == '\t') v++;
+         size_t vl = strlen(v);
+         while (vl > 0 && (v[vl - 1] == '\n' || v[vl - 1] == '\r' || v[vl - 1] == ' ' || v[vl - 1] == '\t'))
+            v[--vl] = '\0';
+         if (strcmp(k, "upscale") == 0 && !ctx->upscale_env_locked)
+            thunk_parse_upscale_value(ctx, v);
+         else if (strcmp(k, "cas") == 0 && !ctx->cas_env_locked)
+            thunk_parse_cas_value(ctx, v);
+         else if (strcmp(k, "framegen") == 0 && !ctx->fg_env_locked)
+            thunk_parse_fg_value(ctx, v);
+         else if (strcmp(k, "hud") == 0 && !ctx->hud_env_locked)
+            thunk_parse_hud_value(ctx, v);
+      }
+      fclose(fp);
+   }
+   if (!ctx->hud_env_locked)
+      thunk_apply_hud_state(ctx);
+}
+
 struct nvk_thunk_metal_ctx *nvk_thunk_metal_ctx_create(const void *ca_metal_layer) {
    @autoreleasepool {
+      thunk_metal_ensure_screen_observers();
       struct nvk_thunk_metal_ctx *ctx = calloc(1, sizeof(*ctx));
       if (!ctx) return NULL;
+      ctx->sinfo = calloc(1, sizeof(*ctx->sinfo));
+      if (ctx->sinfo) {
+         ctx->sinfo->ref = 1U;
+         thunk_init_screen_info(ctx->sinfo);
+      }
+      strlcpy(ctx->api_name, "D3D12", sizeof(ctx->api_name));
+      strlcpy(ctx->hud_corner, "tl", sizeof(ctx->hud_corner));
+      const char *home = getenv("HOME");
+      if (home && home[0])
+         snprintf(ctx->cfg_path, sizeof(ctx->cfg_path), "%s/.config/nvgpu/settings.conf", home);
+
       const char *fenv = getenv("NVGPU_WSI_FPS_LOG");
       ctx->fps_log_enabled = (fenv && fenv[0] != '0' && fenv[0] != '\0');
       const char *benv = getenv("NVGPU_WSI_BILATERAL");
       ctx->bilateral_chroma = !(benv && benv[0] == '0');
+
       const char *menv = getenv("NVGPU_METALFX_UPSCALE");
-      if (menv && menv[0] != '\0' && strcmp(menv, "0") != 0) {
-         uint32_t rw = 0, rh = 0;
-         if (sscanf(menv, "%ux%u", &rw, &rh) == 2 && rw >= 640U && rh >= 360U) {
-            ctx->mfx_mode = 3;
-            ctx->mfx_req_w = rw;
-            ctx->mfx_req_h = rh;
-         } else {
-            float sc = strtof(menv, NULL);
-            if (sc > 1.05f && sc <= 4.0f) {
-               ctx->mfx_mode = 2;
-               ctx->mfx_scale = sc;
-            } else {
-               ctx->mfx_mode = 1;
-            }
-         }
+      if (menv && menv[0] != '\0') {
+         ctx->upscale_env_locked = true;
+         thunk_parse_upscale_value(ctx, menv);
+      } else {
+         thunk_parse_upscale_value(ctx, "auto");
       }
+
       const char *cenv = getenv("NVGPU_METALFX_CAS");
       if (!cenv || !cenv[0]) cenv = getenv("NVGPU_CAS_SHARPEN");
       if (cenv && cenv[0] != '\0') {
-         ctx->mfx_cas_strength = fmaxf(0.0f, fminf(1.0f, strtof(cenv, NULL)));
+         ctx->cas_env_locked = true;
+         thunk_parse_cas_value(ctx, cenv);
       } else {
-         ctx->mfx_cas_strength = 0.45f;
+         thunk_parse_cas_value(ctx, "auto");
       }
+
+      const char *fgenv = getenv("NVGPU_MAC_FG");
+      if (fgenv && fgenv[0] != '\0') {
+         ctx->fg_env_locked = true;
+         thunk_parse_fg_value(ctx, fgenv);
+      } else {
+         thunk_parse_fg_value(ctx, "auto");
+      }
+
+      const char *henv = getenv("NV_HUD");
+      if (henv && henv[0] != '\0') {
+         ctx->hud_env_locked = true;
+         thunk_parse_hud_value(ctx, henv);
+      } else {
+         thunk_parse_hud_value(ctx, "off");
+      }
+
       ctx->fps_win_start_ns = thunk_now_ns();
       ctx->layer = [(CAMetalLayer *)ca_metal_layer retain];
       ctx->device = MTLCreateSystemDefaultDevice();
@@ -686,12 +973,15 @@ struct nvk_thunk_metal_ctx *nvk_thunk_metal_ctx_create(const void *ca_metal_laye
          } else if (err) {
             NSLog(@"[thunk-metal] Failed to compile WSI unpack MSL library: %@", err);
          }
-         ctx->hud = nvk_thunk_hud_create((void *)ctx->device);
          ctx->out_lock = OS_UNFAIR_LOCK_INIT;
-         ctx->mac_fg = nvk_thunk_mac_fg_create((void *)ctx->device,
-                                               (void *)ctx->queue,
-                                               (void *)ctx->layer,
-                                               ctx->fps_log_enabled);
+         thunk_reload_settings_if_needed(ctx, ctx->fps_win_start_ns, true);
+         thunk_apply_hud_state(ctx);
+         if (ctx->fg_policy == 2) {
+            ctx->mac_fg = nvk_thunk_mac_fg_create_always((void *)ctx->device,
+                                                         (void *)ctx->queue,
+                                                         (void *)ctx->layer,
+                                                         ctx->fps_log_enabled);
+         }
       }
       return ctx;
    }
@@ -700,8 +990,11 @@ struct nvk_thunk_metal_ctx *nvk_thunk_metal_ctx_create(const void *ca_metal_laye
 void nvk_thunk_metal_set_hud_source(struct nvk_thunk_metal_ctx *ctx,
                                     volatile void *gpu_shm_ptr,
                                     const char *api_name) {
-   if (ctx && ctx->hud)
-      nvk_thunk_hud_set_source(ctx->hud, gpu_shm_ptr, api_name);
+   if (!ctx) return;
+   if (gpu_shm_ptr) ctx->hud_shm = gpu_shm_ptr;
+   if (api_name && api_name[0]) strlcpy(ctx->api_name, api_name, sizeof(ctx->api_name));
+   if (ctx->hud)
+      nvk_thunk_hud_set_source(ctx->hud, ctx->hud_shm, ctx->api_name);
 }
 
 void nvk_thunk_metal_ctx_destroy(struct nvk_thunk_metal_ctx *ctx) {
@@ -714,6 +1007,8 @@ void nvk_thunk_metal_ctx_destroy(struct nvk_thunk_metal_ctx *ctx) {
       nvk_thunk_hud_destroy(ctx->hud);
       ctx->hud = NULL;
    }
+   thunk_sinfo_release(ctx->sinfo);
+   ctx->sinfo = NULL;
    @autoreleasepool {
       thunk_metal_release_mfx(ctx);
       for (uint32_t i = 0; i < THUNK_BUF_CACHE_N; i++) {
@@ -834,40 +1129,98 @@ static void thunk_metal_mac_fg_out_cb(void *user_ctx,
    os_unfair_lock_unlock(&ctx->out_lock);
 }
 
-void nvk_thunk_metal_blit_and_present_mode(struct nvk_thunk_metal_ctx *ctx,
-                                           void *cpu_ptr, void *cached_mtl_buf,
-                                           uint32_t width, uint32_t height,
-                                           uint32_t row_pitch,
-                                           uint32_t packed_mode, bool is_srgb,
-                                           bool guest_fg_active) {
+void nvk_thunk_metal_blit_and_present_flags(struct nvk_thunk_metal_ctx *ctx,
+                                            void *cpu_ptr, void *cached_mtl_buf,
+                                            uint32_t width, uint32_t height,
+                                            uint32_t row_pitch,
+                                            uint32_t packed_mode, bool is_srgb,
+                                            uint32_t wsi_flags) {
    if (!ctx || !ctx->layer || !ctx->queue || !cpu_ptr)
       return;
    bool want_dump = (access("/tmp/nvgpu_dump_frame", F_OK) == 0);
-   uint64_t t0 = ctx->fps_log_enabled ? thunk_now_ns() : 0;
-   if (width != ctx->last_sync_w || height != ctx->last_sync_h) {
+   uint64_t now = thunk_now_ns();
+   uint64_t t0 = ctx->fps_log_enabled ? now : 0;
+   thunk_reload_settings_if_needed(ctx, now, false);
+
+   uint32_t cur_epoch = __atomic_load_n(&g_fs_screen_epoch, __ATOMIC_ACQUIRE);
+   if (width != ctx->last_sync_w || height != ctx->last_sync_h ||
+       cur_epoch != ctx->last_screen_epoch) {
       ctx->last_sync_w = width;
       ctx->last_sync_h = height;
+      ctx->last_screen_epoch = cur_epoch;
       ctx->fs_sync_countdown = 20U;
    }
    uint64_t pseq = ctx->present_seq++;
    if (ctx->fs_sync_countdown > 0) {
       ctx->fs_sync_countdown--;
-      thunk_metal_schedule_fullscreen_sync(ctx->layer, width, height, true);
+      thunk_metal_schedule_fullscreen_sync(ctx->layer, ctx->sinfo, width, height, true);
    } else if ((pseq & 63ULL) == 0) {
-      thunk_metal_schedule_fullscreen_sync(ctx->layer, width, height, true);
+      thunk_metal_schedule_fullscreen_sync(ctx->layer, ctx->sinfo, width, height, true);
    }
+
+   bool guest_fg_active = (wsi_flags & NVK_WSI_FLAG_GUEST_FG_ACTIVE) != 0;
+   bool guest_fg_supported = (wsi_flags & NVK_WSI_FLAG_GUEST_FG_SUPPORTED) != 0 || guest_fg_active;
+   bool dlss_sr_active = (wsi_flags & NVK_WSI_FLAG_DLSS_SR_ACTIVE) != 0;
+   bool is_helper = (wsi_flags & NVK_WSI_FLAG_HELPER_APP) != 0 || width < 640U || height < 360U;
+
+   if (ctx->cas_auto)
+      ctx->mfx_cas_strength = dlss_sr_active ? 0.25f : 0.45f;
+
    @autoreleasepool {
       uint32_t mfx_out_w = 0, mfx_out_h = 0;
       bool mfx_active = thunk_metal_ensure_mfx(ctx, width, height, ctx->layer.pixelFormat,
                                                ctx->layer.wantsExtendedDynamicRangeContent,
+                                               wsi_flags,
                                                &mfx_out_w, &mfx_out_h);
+      bool want_mac_fg = false;
+      uint32_t ceiling_hz = 0;
+      if (!is_helper && !guest_fg_active) {
+         if (ctx->fg_policy == 1) {
+            want_mac_fg = !guest_fg_supported;
+            ceiling_hz = ctx->sinfo ? __atomic_load_n(&ctx->sinfo->max_hz, __ATOMIC_RELAXED) : 120U;
+         } else if (ctx->fg_policy == 2) {
+            want_mac_fg = true;
+            ceiling_hz = 0;
+         }
+      }
       bool fg_emit_interp = false;
-      id<MTLTexture> fg_dst = ctx->mac_fg
-         ? (id<MTLTexture>)nvk_thunk_mac_fg_begin_frame(ctx->mac_fg, width, height,
-                                                        (uint32_t)ctx->layer.pixelFormat,
-                                                        guest_fg_active, &fg_emit_interp)
-         : nil;
-      bool gpu_dump = want_dump && (ctx->hud != NULL || packed_mode != 0U || mfx_active || fg_dst != nil);
+      id<MTLTexture> fg_dst = nil;
+      if (want_mac_fg) {
+         if (!ctx->mac_fg && ctx->device && ctx->queue) {
+            ctx->mac_fg = nvk_thunk_mac_fg_create_always((void *)ctx->device,
+                                                         (void *)ctx->queue,
+                                                         (void *)ctx->layer,
+                                                         ctx->fps_log_enabled);
+         }
+         if (ctx->mac_fg) {
+            fg_dst = (id<MTLTexture>)nvk_thunk_mac_fg_begin_frame(ctx->mac_fg, width, height,
+                                                                  (uint32_t)ctx->layer.pixelFormat,
+                                                                  false, ceiling_hz, &fg_emit_interp);
+         }
+      } else if (ctx->mac_fg) {
+         nvk_thunk_mac_fg_idle(ctx->mac_fg);
+      }
+
+      if (ctx->hud && ctx->hud_enabled) {
+         char tags[40] = "";
+         if (guest_fg_active) {
+            strlcat(tags, "DLSS-FG", sizeof(tags));
+         } else if (fg_dst != nil) {
+            strlcat(tags, "MAC-FG", sizeof(tags));
+         } else if (dlss_sr_active) {
+            strlcat(tags, "DLSS", sizeof(tags));
+         }
+         if (mfx_active) {
+            if (tags[0]) strlcat(tags, " \xC2\xB7 ", sizeof(tags));
+            strlcat(tags, "MFX", sizeof(tags));
+         }
+         if (strcmp(tags, ctx->last_hud_tags) != 0) {
+            strlcpy(ctx->last_hud_tags, tags, sizeof(ctx->last_hud_tags));
+            nvk_thunk_hud_set_tags(ctx->hud, tags);
+         }
+      }
+
+      bool gpu_dump = want_dump && ((ctx->hud != NULL && ctx->hud_enabled) || packed_mode != 0U || mfx_active || fg_dst != nil);
       if (want_dump && !gpu_dump)
          thunk_maybe_dump_frame((const uint8_t *)cpu_ptr, width, height, row_pitch, ctx->layer.pixelFormat);
 
@@ -1011,6 +1364,18 @@ void nvk_thunk_metal_blit_and_present_mode(struct nvk_thunk_metal_ctx *ctx,
          ctx->fps_frames = 0;
       }
    }
+}
+
+void nvk_thunk_metal_blit_and_present_mode(struct nvk_thunk_metal_ctx *ctx,
+                                           void *cpu_ptr, void *cached_mtl_buf,
+                                           uint32_t width, uint32_t height,
+                                           uint32_t row_pitch,
+                                           uint32_t packed_mode, bool is_srgb,
+                                           bool guest_fg_active) {
+   nvk_thunk_metal_blit_and_present_flags(ctx, cpu_ptr, cached_mtl_buf,
+                                          width, height, row_pitch,
+                                          packed_mode, is_srgb,
+                                          guest_fg_active ? NVK_WSI_FLAG_GUEST_FG_ACTIVE : 0U);
 }
 
 void nvk_thunk_metal_blit_and_present_ex(struct nvk_thunk_metal_ctx *ctx,

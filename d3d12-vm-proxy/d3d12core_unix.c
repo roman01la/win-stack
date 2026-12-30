@@ -874,7 +874,7 @@ static NTSTATUS uop_metal_present(void *raw) {
    } else if (s_oob_hold > 0) {
       s_oob_hold--;
    }
-   bool guest_fg_active = (s_oob_hold > 0);
+   uint32_t wsi_flags = a->wsi_flags | ((s_oob_hold > 0) ? NVK_WSI_FLAG_GUEST_FG_ACTIVE : 0U);
    __atomic_fetch_add(&g_prof_pres_calls, 1, __ATOMIC_RELAXED);
    __atomic_store_n(&g_prof_fg_sim, a->fg_sim_starts, __ATOMIC_RELAXED);
    __atomic_store_n(&g_prof_fg_ps, a->fg_pres_starts, __ATOMIC_RELAXED);
@@ -883,8 +883,8 @@ static NTSTATUS uop_metal_present(void *raw) {
    __atomic_store_n(&g_prof_fg_min_us, a->fg_min_us, __ATOMIC_RELAXED);
    __atomic_store_n(&g_prof_fg_mode, a->fg_ll_mode, __ATOMIC_RELAXED);
    if (!ctx || !cpu) { a->status = 0; return STATUS_SUCCESS; }
-   nvk_thunk_metal_blit_and_present_mode(ctx, cpu, NULL, a->width, a->height, a->row_pitch,
-                                         a->packed_422, a->is_srgb != 0, guest_fg_active);
+   nvk_thunk_metal_blit_and_present_flags(ctx, cpu, NULL, a->width, a->height, a->row_pitch,
+                                          a->packed_422, a->is_srgb != 0, wsi_flags);
    maybe_log_host_prof(now_ns());
    a->status = 0;
    return STATUS_SUCCESS;

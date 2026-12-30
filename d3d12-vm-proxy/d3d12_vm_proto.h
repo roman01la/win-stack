@@ -311,6 +311,8 @@ struct d3d12_uop_metal_present_args {
    uint64_t fg_sleep_us;
    uint32_t fg_min_us;
    uint32_t fg_ll_mode;
+   uint32_t wsi_flags;
+   uint32_t _wsi_pad;
 };
 
 struct d3d12_uop_get_layer_args {

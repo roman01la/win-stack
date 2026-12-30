@@ -122,14 +122,17 @@ struct nvk_thunk_hud {
    volatile uint32_t          active_tex;   /* 0 or 1, swapped atomically by worker */
    volatile uint32_t          tex_ready;    /* 1 once first frame has been uploaded */
 
-   enum hud_corner            corner;
+   volatile uint32_t          enabled;
+   volatile uint32_t          corner;
    float                      user_scale;
    float                      bg_alpha;
 
    /* Optional GPU telemetry SHM (pointer into g_ctrl_shm + NV_HUD_SHM_OFF) */
    volatile struct nv_hud_gpu_stats *gpu_shm;
    bool                       gpu_shm_ref_taken;
+   os_unfair_lock             meta_lock;
    char                       api_name[24];
+   char                       tags[40];
 
    /* Per-frame timing ring buffer (guarded by ft_lock so both cb0 and Mac-FG cb1 record safely) */
    os_unfair_lock             ft_lock;
@@ -803,7 +806,15 @@ static void hud_render_bitmap(struct nvk_thunk_hud *hud) {
       y -= 10.0;
 
       /* ---- API / FPS / FRAMETIME SECTION ---- */
-      hud_draw_text(cg, hud->font_hdr, hud->api_name[0] ? hud->api_name : "D3D12", lx, y, false, gr_r, gr_g, gr_b, 0.95);
+      char hdr_line[80];
+      os_unfair_lock_lock(&hud->meta_lock);
+      const char *api_s = hud->api_name[0] ? hud->api_name : "D3D12";
+      if (hud->tags[0])
+         snprintf(hdr_line, sizeof(hdr_line), "%s \xC2\xB7 %s", api_s, hud->tags);
+      else
+         strlcpy(hdr_line, api_s, sizeof(hdr_line));
+      os_unfair_lock_unlock(&hud->meta_lock);
+      hud_draw_text(cg, hud->font_hdr, hdr_line, lx, y, false, gr_r, gr_g, gr_b, 0.95);
       y -= 26.0;
 
       /* FPS (crisp white) */
@@ -911,13 +922,15 @@ static void *hud_worker_main(void *arg) {
 
    uint32_t tick = 0;
    while (!__atomic_load_n(&hud->stop, __ATOMIC_ACQUIRE)) {
-      if ((tick & 1U) == 0U) {
-         hud_sample_host_sensors(hud);
+      if (__atomic_load_n(&hud->enabled, __ATOMIC_ACQUIRE)) {
+         if ((tick & 1U) == 0U) {
+            hud_sample_host_sensors(hud);
+         }
+         hud_render_bitmap(hud);
+         tick++;
       }
-      hud_render_bitmap(hud);
-      tick++;
 
-      /* Sleep 250 ms (interruptible on destroy) */
+      /* Sleep 250 ms (interruptible on destroy / mode toggle) */
       struct timespec ts;
       clock_gettime(CLOCK_REALTIME, &ts);
       ts.tv_nsec += 250000000L;
@@ -935,9 +948,17 @@ static void *hud_worker_main(void *arg) {
 /* ============================================================================
  * Public API
  * ============================================================================ */
-struct nvk_thunk_hud *nvk_thunk_hud_create(void *mtl_device) {
-   const char *env = getenv("NV_HUD");
-   if (!env || !env[0] || strcmp(env, "0") == 0 || strcasecmp(env, "off") == 0 || strcasecmp(env, "false") == 0)
+static uint32_t hud_parse_corner(const char *s) {
+   if (!s || !s[0]) return HUD_CORNER_TL;
+   if (strcasecmp(s, "tr") == 0 || strcasecmp(s, "top-right") == 0)         return HUD_CORNER_TR;
+   if (strcasecmp(s, "bl") == 0 || strcasecmp(s, "bottom-left") == 0)       return HUD_CORNER_BL;
+   if (strcasecmp(s, "br") == 0 || strcasecmp(s, "bottom-right") == 0)      return HUD_CORNER_BR;
+   return HUD_CORNER_TL;
+}
+
+struct nvk_thunk_hud *nvk_thunk_hud_create_with_mode(void *mtl_device, const char *mode_str) {
+   if (!mode_str || !mode_str[0] || strcmp(mode_str, "0") == 0 ||
+       strcasecmp(mode_str, "off") == 0 || strcasecmp(mode_str, "false") == 0)
       return NULL;
 
    id<MTLDevice> dev = (id<MTLDevice>)mtl_device;
@@ -947,10 +968,9 @@ struct nvk_thunk_hud *nvk_thunk_hud_create(void *mtl_device) {
       struct nvk_thunk_hud *hud = (struct nvk_thunk_hud *)calloc(1, sizeof(*hud));
       if (!hud) return NULL;
 
-      hud->corner = HUD_CORNER_TL;
-      if (strcasecmp(env, "tr") == 0 || strcasecmp(env, "top-right") == 0)         hud->corner = HUD_CORNER_TR;
-      else if (strcasecmp(env, "bl") == 0 || strcasecmp(env, "bottom-left") == 0)  hud->corner = HUD_CORNER_BL;
-      else if (strcasecmp(env, "br") == 0 || strcasecmp(env, "bottom-right") == 0) hud->corner = HUD_CORNER_BR;
+      __atomic_store_n(&hud->enabled, 1U, __ATOMIC_RELAXED);
+      __atomic_store_n(&hud->corner, hud_parse_corner(mode_str), __ATOMIC_RELAXED);
+      hud->meta_lock = OS_UNFAIR_LOCK_INIT;
 
       const char *sc_env = getenv("NV_HUD_SCALE");
       hud->user_scale = (sc_env && sc_env[0]) ? (float)atof(sc_env) : 1.0f;
@@ -1027,12 +1047,41 @@ struct nvk_thunk_hud *nvk_thunk_hud_create(void *mtl_device) {
    }
 }
 
+struct nvk_thunk_hud *nvk_thunk_hud_create(void *mtl_device) {
+   return nvk_thunk_hud_create_with_mode(mtl_device, getenv("NV_HUD"));
+}
+
+void nvk_thunk_hud_set_mode(struct nvk_thunk_hud *hud, bool enabled, const char *corner_str) {
+   if (!hud) return;
+   if (corner_str && corner_str[0])
+      __atomic_store_n(&hud->corner, hud_parse_corner(corner_str), __ATOMIC_RELEASE);
+   uint32_t prev = __atomic_exchange_n(&hud->enabled, enabled ? 1U : 0U, __ATOMIC_ACQ_REL);
+   if (enabled && !prev && hud->worker_started) {
+      os_unfair_lock_lock(&hud->ft_lock);
+      hud->last_frame_ns = 0;
+      os_unfair_lock_unlock(&hud->ft_lock);
+      pthread_mutex_lock(&hud->mtx);
+      pthread_cond_broadcast(&hud->cv);
+      pthread_mutex_unlock(&hud->mtx);
+   }
+}
+
+void nvk_thunk_hud_set_tags(struct nvk_thunk_hud *hud, const char *tags) {
+   if (!hud) return;
+   os_unfair_lock_lock(&hud->meta_lock);
+   strlcpy(hud->tags, tags ? tags : "", sizeof(hud->tags));
+   os_unfair_lock_unlock(&hud->meta_lock);
+}
+
 void nvk_thunk_hud_set_source(struct nvk_thunk_hud *hud,
                               volatile void *gpu_shm_ptr,
                               const char *api_name) {
    if (!hud) return;
-   if (api_name && api_name[0])
+   if (api_name && api_name[0]) {
+      os_unfair_lock_lock(&hud->meta_lock);
       strlcpy(hud->api_name, api_name, sizeof(hud->api_name));
+      os_unfair_lock_unlock(&hud->meta_lock);
+   }
    if (gpu_shm_ptr && !hud->gpu_shm_ref_taken) {
       volatile struct nv_hud_gpu_stats *shm = (volatile struct nv_hud_gpu_stats *)gpu_shm_ptr;
       hud->gpu_shm = shm;
@@ -1080,7 +1129,7 @@ void nvk_thunk_hud_destroy(struct nvk_thunk_hud *hud) {
 }
 
 void nvk_thunk_hud_record_frame(struct nvk_thunk_hud *hud) {
-   if (__builtin_expect(!hud, 1)) return;
+   if (__builtin_expect(!hud || !__atomic_load_n(&hud->enabled, __ATOMIC_RELAXED), 1)) return;
    uint64_t now = hud_now_ns();
    os_unfair_lock_lock(&hud->ft_lock);
    if (hud->last_frame_ns != 0 && now > hud->last_frame_ns) {
@@ -1109,10 +1158,11 @@ static bool hud_compute_rect(struct nvk_thunk_hud *hud, uint32_t dst_w, uint32_t
    if (w > (float)dst_w - 2.0f * margin) w = (float)dst_w - 2.0f * margin;
    if (h > (float)dst_h - 2.0f * margin) h = (float)dst_h - 2.0f * margin;
 
+   uint32_t corner = __atomic_load_n(&hud->corner, __ATOMIC_RELAXED);
    float x0 = margin, y0 = margin;
-   if (hud->corner == HUD_CORNER_TR || hud->corner == HUD_CORNER_BR)
+   if (corner == HUD_CORNER_TR || corner == HUD_CORNER_BR)
       x0 = (float)dst_w - margin - w;
-   if (hud->corner == HUD_CORNER_BL || hud->corner == HUD_CORNER_BR)
+   if (corner == HUD_CORNER_BL || corner == HUD_CORNER_BR)
       y0 = (float)dst_h - margin - h;
    float x1 = x0 + w;
    float y1 = y0 + h;
@@ -1146,7 +1196,7 @@ void nvk_thunk_hud_encode_in_pass(struct nvk_thunk_hud *hud,
                                   void *mtl_render_encoder,
                                   uint32_t mtl_pixel_format,
                                   uint32_t dst_w, uint32_t dst_h) {
-   if (__builtin_expect(!hud, 1)) return;
+   if (__builtin_expect(!hud || !__atomic_load_n(&hud->enabled, __ATOMIC_RELAXED), 1)) return;
    if (__builtin_expect(!__atomic_load_n(&hud->tex_ready, __ATOMIC_ACQUIRE), 0)) return;
    id<MTLRenderCommandEncoder> renc = (id<MTLRenderCommandEncoder>)mtl_render_encoder;
    if (!renc) return;
@@ -1177,7 +1227,7 @@ void nvk_thunk_hud_encode_in_pass(struct nvk_thunk_hud *hud,
 void nvk_thunk_hud_encode_standalone(struct nvk_thunk_hud *hud,
                                      void *mtl_cmd_buf,
                                      void *mtl_dst_tex) {
-   if (__builtin_expect(!hud, 1)) return;
+   if (__builtin_expect(!hud || !__atomic_load_n(&hud->enabled, __ATOMIC_RELAXED), 1)) return;
    if (__builtin_expect(!__atomic_load_n(&hud->tex_ready, __ATOMIC_ACQUIRE), 0)) return;
    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)mtl_cmd_buf;
    id<MTLTexture> dst = (id<MTLTexture>)mtl_dst_tex;

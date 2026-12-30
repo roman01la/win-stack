@@ -78,10 +78,10 @@ NV_HUD=1 NVGPU_MAC_FG=1 ./sikarugir-rtx5070 --steam-app 1449560
 | Variable | Default | Description |
 | --- | --- | --- |
 | `NV_GLCACHE_FILE` | auto per-game (`~/.cache/nvidia-linux-icd/glcache_<slug>.pack`) | Explicit override for the persistent NVIDIA `GLCache` + `vkd3d-proton` shader cache pack |
-| `NV_HUD` | unset (`0`) | Set `1`, `tl`, `tr`, `bl`, or `br` to enable the zero-RTX-cost Metal overlay (final post-FG FPS + game/`wineserver` RAM) |
-| `NVGPU_METALFX_UPSCALE` | unset (`0`) | Set `1` (native display), float scale, or `WxH` for MetalFX SpatialScaler + CAS upscaling |
-| `NVGPU_METALFX_CAS` / `NVGPU_CAS_SHARPEN` | `0.45` | CAS sharpening strength (`0.0`..`1.0`) when MetalFX upscaling is active |
-| `NVGPU_MAC_FG` | unset (`0`) | Set `1` for Mac-side 2× optical-flow frame generation (automatically bypasses when NVIDIA DLSS FG is active) |
+| `NV_HUD` | unset (`off`) | Set `1`, `tl`, `tr`, `bl`, or `br` to enable the zero-RTX-cost Metal overlay (final post-FG FPS + active tags + game/`wineserver` RAM); also live-configurable via `~/.config/nvgpu/settings.conf` / `NVGPU Monitor.app` |
+| `NVGPU_METALFX_UPSCALE` | `auto` | Set `auto` (sub-native → live Retina backing pixels), `dlss` (only when DLSS SR/RR is active), `2x`/float scale, `WxH`, or `0`/`off` |
+| `NVGPU_METALFX_CAS` / `NVGPU_CAS_SHARPEN` | `auto` | Set `auto` (`0.25` when DLSS SR/RR is active, `0.45` otherwise) or `0.0`..`1.0` |
+| `NVGPU_MAC_FG` | `auto` | Set `auto` (enables Apple Silicon 2× optical-flow FG for non-DLSS-FG games with refresh-ceiling hysteresis; respects in-game FG setting for DLSS-FG games), `1`/`on`, or `0`/`off` |
 | `RTX5070_HAGS_SHIM` | `1` | Set `0` to disable `libwine_hags_shim.dylib` |
 | `SIKARUGIR_APP` | `$HOME/Applications/Sikarugir/Steam.app` | Path to Sikarugir app bundle |
 | `WINEPREFIX` | `$SIKARUGIR_APP/Contents/SharedSupport/prefix` | Wine prefix path |
