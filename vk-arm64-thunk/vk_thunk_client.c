@@ -3720,8 +3720,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkCreateSwapchainKHR(
          sc->latency_enabled = (((const VkSwapchainLatencyCreateInfoNV *)pn)->latencyModeEnable != VK_FALSE);
       }
    }
-   if (!sf->is_display)
+   if (!sf->is_display) {
       sc->mtl = nvk_thunk_metal_ctx_create(sf->ca_metal_layer);
+      if (sc->mtl) {
+         volatile void *hud_shm = (dev->conn && dev->conn->direct_ctrl && dev->conn->direct_ctrl_size >= 0x2000ULL)
+            ? (volatile void *)(dev->conn->direct_ctrl + 0x1000U) : NULL;
+         nvk_thunk_metal_set_hud_source(sc->mtl, hud_shm, "VULKAN");
+      }
+   }
    for (uint32_t i = 0; i < resp->image_count && i < NVK_VKD_WSI_MAX_IMAGES; i++) {
       sc->images[i] = resp->images[i];
       sc->staging_mems[i] = resp->staging_mems[i];

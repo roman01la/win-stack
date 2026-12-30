@@ -6,6 +6,7 @@
  * as zero-copy MTLBuffers (newBufferWithBytesNoCopy:) and blits to CAMetalDrawable.
  */
 #include "vk_thunk_metal.h"
+#include "vk_thunk_hud.h"
 
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -97,6 +98,7 @@ struct nvk_thunk_metal_ctx {
    uint64_t                   fps_win_start_ns;
    uint64_t                   fps_blit_ns_sum;
    uint32_t                   fps_frames;
+   struct nvk_thunk_hud      *hud;
 };
 
 static const char *k_wsi_ycocg422_msl =
@@ -259,13 +261,25 @@ struct nvk_thunk_metal_ctx *nvk_thunk_metal_ctx_create(const void *ca_metal_laye
          } else if (err) {
             NSLog(@"[thunk-metal] Failed to compile YCoCg422 MSL library: %@", err);
          }
+         ctx->hud = nvk_thunk_hud_create((void *)ctx->device);
       }
       return ctx;
    }
 }
 
+void nvk_thunk_metal_set_hud_source(struct nvk_thunk_metal_ctx *ctx,
+                                    volatile void *gpu_shm_ptr,
+                                    const char *api_name) {
+   if (ctx && ctx->hud)
+      nvk_thunk_hud_set_source(ctx->hud, gpu_shm_ptr, api_name);
+}
+
 void nvk_thunk_metal_ctx_destroy(struct nvk_thunk_metal_ctx *ctx) {
    if (!ctx) return;
+   if (ctx->hud) {
+      nvk_thunk_hud_destroy(ctx->hud);
+      ctx->hud = NULL;
+   }
    @autoreleasepool {
       for (uint32_t i = 0; i < ctx->unpackPSOCount; i++) {
          [ctx->unpackPSO[i] release];
@@ -311,7 +325,11 @@ void nvk_thunk_metal_blit_and_present_ex(struct nvk_thunk_metal_ctx *ctx,
                                          bool packed_422, bool is_srgb) {
    if (!ctx || !ctx->layer || !ctx->queue || !cpu_ptr)
       return;
-   thunk_maybe_dump_frame((const uint8_t *)cpu_ptr, width, height, row_pitch, packed_422, ctx->layer.pixelFormat);
+   bool want_dump = (access("/tmp/nvgpu_dump_frame", F_OK) == 0);
+   if (want_dump && !ctx->hud)
+      thunk_maybe_dump_frame((const uint8_t *)cpu_ptr, width, height, row_pitch, packed_422, ctx->layer.pixelFormat);
+   if (ctx->hud)
+      nvk_thunk_hud_record_frame(ctx->hud);
    uint64_t t0 = ctx->fps_log_enabled ? thunk_now_ns() : 0;
    @autoreleasepool {
       id<CAMetalDrawable> drawable = [ctx->layer nextDrawable];
@@ -345,6 +363,12 @@ void nvk_thunk_metal_blit_and_present_ex(struct nvk_thunk_metal_ctx *ctx,
                [renc setFragmentBuffer:src offset:0 atIndex:0];
                [renc setFragmentBytes:params length:sizeof(params) atIndex:1];
                [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+               if (ctx->hud) {
+                  nvk_thunk_hud_encode_in_pass(ctx->hud, (void *)renc,
+                                               (uint32_t)drawable.texture.pixelFormat,
+                                               (uint32_t)drawable.texture.width,
+                                               (uint32_t)drawable.texture.height);
+               }
                [renc endEncoding];
             }
          }
@@ -368,9 +392,40 @@ void nvk_thunk_metal_blit_and_present_ex(struct nvk_thunk_metal_ctx *ctx,
          } else if (enc) {
             [enc endEncoding];
          }
+         if (ctx->hud)
+            nvk_thunk_hud_encode_standalone(ctx->hud, (void *)cb, (void *)drawable.texture);
       }
-      [cb presentDrawable:drawable];
-      [cb commit];
+      if (want_dump && ctx->hud) {
+         /* Single-frame readback of composited drawable (including HUD) */
+         uint32_t dw = (uint32_t)drawable.texture.width;
+         uint32_t dh = (uint32_t)drawable.texture.height;
+         uint32_t bpr = dw * 4U;
+         id<MTLBuffer> rb = [ctx->device newBufferWithLength:(NSUInteger)bpr * dh
+                                                     options:MTLResourceStorageModeShared];
+         if (rb) {
+            id<MTLBlitCommandEncoder> benc = [cb blitCommandEncoder];
+            [benc copyFromTexture:drawable.texture
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(dw, dh, 1)
+                         toBuffer:rb
+                destinationOffset:0
+           destinationBytesPerRow:bpr
+         destinationBytesPerImage:(NSUInteger)bpr * dh];
+            [benc endEncoding];
+         }
+         [cb presentDrawable:drawable];
+         [cb commit];
+         if (rb) {
+            [cb waitUntilCompleted];
+            thunk_maybe_dump_frame((const uint8_t *)[rb contents], dw, dh, bpr, false, drawable.texture.pixelFormat);
+            [rb release];
+         }
+      } else {
+         [cb presentDrawable:drawable];
+         [cb commit];
+      }
    }
    if (ctx->fps_log_enabled) {
       uint64_t now = thunk_now_ns();

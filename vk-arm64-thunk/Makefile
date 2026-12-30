@@ -19,14 +19,17 @@ gen: $(GEN)/gen_vk_thunk_ops.h $(GEN)/gen_vk_thunk_structs.h $(GEN)/gen_vk_thunk
 $(GEN)/gen_vk_thunk_ops.h $(GEN)/gen_vk_thunk_structs.h $(GEN)/gen_vk_thunk_client.inc $(GEN)/gen_vk_thunk_server.inc: gen_vk_thunk.py $(VK_XML) $(NVK_EPS)
 	python3 gen_vk_thunk.py --xml $(VK_XML) --entrypoints $(NVK_EPS) --out-dir $(GEN)
 
-$(BUILD)/vk_thunk_metal.o: vk_thunk_metal.m vk_thunk_metal.h | $(BUILD)
+$(BUILD)/vk_thunk_metal.o: vk_thunk_metal.m vk_thunk_metal.h vk_thunk_hud.h | $(BUILD)
 	$(CC) -arch x86_64 -O2 -fPIC $(COMMON_FLAGS) -c $< -o $@
 
-$(BUILD)/libvulkan_nouveau_thunk.dylib: vk_thunk_client.c $(BUILD)/vk_thunk_metal.o vk_thunk_proto.h vk_thunk_ring.h gen | $(BUILD)
+$(BUILD)/vk_thunk_hud.o: vk_thunk_hud.m vk_thunk_hud.h | $(BUILD)
+	$(CC) -arch x86_64 -O2 -fPIC $(COMMON_FLAGS) -c $< -o $@
+
+$(BUILD)/libvulkan_nouveau_thunk.dylib: vk_thunk_client.c $(BUILD)/vk_thunk_metal.o $(BUILD)/vk_thunk_hud.o vk_thunk_proto.h vk_thunk_ring.h gen | $(BUILD)
 	$(CC) -arch x86_64 -O2 -std=c11 -dynamiclib $(COMMON_FLAGS) \
 	  -install_name @rpath/libvulkan_nouveau_thunk.dylib \
-	  vk_thunk_client.c $(BUILD)/vk_thunk_metal.o \
-	  -framework Metal -framework QuartzCore -framework Foundation -framework CoreGraphics \
+	  vk_thunk_client.c $(BUILD)/vk_thunk_metal.o $(BUILD)/vk_thunk_hud.o \
+	  -framework Metal -framework QuartzCore -framework Foundation -framework CoreGraphics -framework CoreText -framework IOKit \
 	  -Wl,-rpath,@loader_path/../../../nvgpu-apple-kext/compute/build \
 	  -o $@
 	codesign --force --sign - --timestamp=none $@

@@ -821,6 +821,11 @@ static NTSTATUS uop_metal_create(void *raw) {
                                                  fmt,
                                                  VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, true, true);
    struct nvk_thunk_metal_ctx *ctx = nvk_thunk_metal_ctx_create(layer);
+   if (ctx) {
+      volatile void *hud_shm = (g_st.direct_ctrl && g_st.direct_ctrl_size >= 0x2000ULL)
+         ? (volatile void *)(g_st.direct_ctrl + 0x1000U) : NULL;
+      nvk_thunk_metal_set_hud_source(ctx, hud_shm, "D3D12");
+   }
    fprintf(stderr, "[d3d12-vm-unix] metal_create %ux%u dxgi_fmt=%u vkfmt=%u cfg=%d layer=%p -> ctx=%p\n",
            a->width, a->height, a->is_bgra, fmt, (int)vr, layer, (void *)ctx);
    fflush(stderr);

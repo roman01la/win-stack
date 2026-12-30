@@ -17,12 +17,12 @@ all: $(BUILD)/d3d12core.so $(BUILD)/d3d12core.dll $(BUILD)/d3d12.dll
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/d3d12core.so: d3d12core_unix.c d3d12_vm_proto.h $(THUNK_DIR)/vk_thunk_proto.h $(THUNK_DIR)/vk_thunk_ring.h $(THUNK_DIR)/build/vk_thunk_metal.o | $(BUILD)
+$(BUILD)/d3d12core.so: d3d12core_unix.c d3d12_vm_proto.h $(THUNK_DIR)/vk_thunk_proto.h $(THUNK_DIR)/vk_thunk_ring.h $(THUNK_DIR)/build/vk_thunk_metal.o $(THUNK_DIR)/build/vk_thunk_hud.o | $(BUILD)
 	$(UNIX_CC) -arch x86_64 -O2 -std=c11 -mmacosx-version-min=15.0 -isysroot $(SDK) \
 	  -I$(MESA_INC) -Wall -Wextra -Wno-unused-parameter -Wno-gnu-variable-sized-type-not-at-end \
 	  -dynamiclib -install_name d3d12core.so \
-	  d3d12core_unix.c $(THUNK_DIR)/build/vk_thunk_metal.o \
-	  -framework Metal -framework QuartzCore -framework Foundation -framework CoreGraphics \
+	  d3d12core_unix.c $(THUNK_DIR)/build/vk_thunk_metal.o $(THUNK_DIR)/build/vk_thunk_hud.o \
+	  -framework Metal -framework QuartzCore -framework Foundation -framework CoreGraphics -framework CoreText -framework IOKit \
 	  -lpthread -o $@
 	codesign --force --sign - --timestamp=none $@
 

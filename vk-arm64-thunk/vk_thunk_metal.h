@@ -22,6 +22,9 @@ void nvk_thunk_metal_set_hdr_metadata(const void *ca_metal_layer,
                                       const VkHdrMetadataEXT *meta);
 
 struct nvk_thunk_metal_ctx *nvk_thunk_metal_ctx_create(const void *ca_metal_layer);
+void nvk_thunk_metal_set_hud_source(struct nvk_thunk_metal_ctx *ctx,
+                                    volatile void *gpu_shm_ptr,
+                                    const char *api_name);
 void nvk_thunk_metal_ctx_destroy(struct nvk_thunk_metal_ctx *ctx);
 void *nvk_thunk_metal_create_buffer(struct nvk_thunk_metal_ctx *ctx,
                                     void *cpu_ptr, uint32_t height, uint32_t row_pitch);
