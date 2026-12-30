@@ -143,7 +143,8 @@ struct nvk_vkd_direct_ctrl_hdr {
    volatile uint32_t ring_active;
    volatile uint32_t chan_mask;
    volatile uint32_t guest_wake_mask;
-   uint32_t          _pad[11];
+   volatile uint32_t prof_flags;      /* bit 0: NV_D3D12_PROF enabled from host */
+   uint32_t          _pad[10];
 };
 
 struct nvk_vkd_direct_chan_hdr {

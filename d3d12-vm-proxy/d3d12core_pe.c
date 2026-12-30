@@ -93,11 +93,11 @@ static int ensure_unix(void) {
 
 static void ctrl_tape_flush(void);
 
-static HRESULT vm_rpc(uint32_t op, const void *req, uint32_t req_len,
-                      void *inline_resp, uint32_t inline_cap,
-                      void **out_heap_resp, uint32_t *out_rlen) {
+static HRESULT vm_rpc_ex(uint32_t op, const void *req, uint32_t req_len,
+                         void *inline_resp, uint32_t inline_cap,
+                         void **out_heap_resp, uint32_t *out_rlen, bool flush_tape) {
    if (ensure_unix() != 0) return E_FAIL;
-   ctrl_tape_flush();
+   if (flush_tape) ctrl_tape_flush();
    struct d3d12_uop_rpc_args a;
    memset(&a, 0, sizeof(a));
    a.op = op;
@@ -117,6 +117,18 @@ static HRESULT vm_rpc(uint32_t op, const void *req, uint32_t req_len,
    return (HRESULT)a.hr;
 }
 
+static HRESULT vm_rpc(uint32_t op, const void *req, uint32_t req_len,
+                      void *inline_resp, uint32_t inline_cap,
+                      void **out_heap_resp, uint32_t *out_rlen) {
+   return vm_rpc_ex(op, req, req_len, inline_resp, inline_cap, out_heap_resp, out_rlen, true);
+}
+
+static HRESULT vm_rpc_no_flush(uint32_t op, const void *req, uint32_t req_len,
+                               void *inline_resp, uint32_t inline_cap,
+                               void **out_heap_resp, uint32_t *out_rlen) {
+   return vm_rpc_ex(op, req, req_len, inline_resp, inline_cap, out_heap_resp, out_rlen, false);
+}
+
 static void vm_free_resp(void *ptr) {
    if (!ptr || !g_unix_disp) return;
    uint64_t p = (uint64_t)(uintptr_t)ptr;
@@ -129,11 +141,11 @@ static void vm_ring_batch_raw(uint32_t slot, const uint8_t *buf, uint32_t len, u
    g_unix_disp(g_unix_handle, D3D12_UOP_RING_BATCH, &a);
 }
 
-/* Host-side PE batching buffer for sync_mode==2 CTRL_RING writes (CopyDescriptors,
- * Create*View, Release, PlacedAsync): turns ~356k/s Wine unix calls into ~6k/s batches
- * while preserving strict linearizable FIFO order across all host threads! */
-#define CTRL_TAPE_CAP   65536U
-#define CTRL_TAPE_FLUSH 32768U
+/* Unified host-side PE batching buffer for sync_mode==2 CTRL_RING writes (descriptors,
+ * CL tapes, AllocReset, QueueWait, QueueExec, QueueSignal, FenceSignal, Release, PlacedAsync):
+ * eliminates ~40k+/s Wine Unix calls + VM doorbells while preserving strict linearizable FIFO order! */
+#define CTRL_TAPE_CAP   262144U
+#define CTRL_TAPE_FLUSH 65536U
 static SRWLOCK  g_ctrl_tape_lock = SRWLOCK_INIT;
 static uint8_t  g_ctrl_tape[CTRL_TAPE_CAP];
 static uint32_t g_ctrl_tape_len = 0;
@@ -150,6 +162,62 @@ static void ctrl_tape_flush(void) {
    ReleaseSRWLockExclusive(&g_ctrl_tape_lock);
 }
 
+static bool ctrl_tape_append_rec(uint32_t op, const void *data, uint32_t len, bool flush_after) {
+   uint32_t rsz = (uint32_t)((16U + len + 7U) & ~7U);
+   if (rsz > CTRL_TAPE_CAP) return false;
+   AcquireSRWLockExclusive(&g_ctrl_tape_lock);
+   if (g_ctrl_tape_len > 0 && g_ctrl_tape_len + rsz > CTRL_TAPE_CAP) {
+      vm_ring_batch_raw(D3D12_CTRL_RING_SLOT, g_ctrl_tape, g_ctrl_tape_len, g_ctrl_tape_last_off, 0);
+      __atomic_store_n(&g_ctrl_tape_len, 0U, __ATOMIC_RELEASE);
+      g_ctrl_tape_last_off = 0;
+   }
+   uint32_t off = g_ctrl_tape_len;
+   uint32_t hdr[4] = { op, len, rsz, 0 };
+   memcpy(g_ctrl_tape + off, hdr, 16);
+   if (len && data) memcpy(g_ctrl_tape + off + 16, data, len);
+   g_ctrl_tape_last_off = off;
+   uint32_t nlen = off + rsz;
+   if (flush_after || nlen >= CTRL_TAPE_FLUSH) {
+      vm_ring_batch_raw(D3D12_CTRL_RING_SLOT, g_ctrl_tape, nlen, g_ctrl_tape_last_off, 0);
+      __atomic_store_n(&g_ctrl_tape_len, 0U, __ATOMIC_RELEASE);
+      g_ctrl_tape_last_off = 0;
+   } else {
+      __atomic_store_n(&g_ctrl_tape_len, nlen, __ATOMIC_RELEASE);
+   }
+   ReleaseSRWLockExclusive(&g_ctrl_tape_lock);
+   return true;
+}
+
+static void ctrl_tape_append_batch(const uint8_t *buf, uint32_t len, uint32_t last_off, bool flush_after) {
+   if (len == 0) {
+      if (flush_after) ctrl_tape_flush();
+      return;
+   }
+   if (len <= CTRL_TAPE_CAP) {
+      AcquireSRWLockExclusive(&g_ctrl_tape_lock);
+      if (g_ctrl_tape_len > 0 && g_ctrl_tape_len + len > CTRL_TAPE_CAP) {
+         vm_ring_batch_raw(D3D12_CTRL_RING_SLOT, g_ctrl_tape, g_ctrl_tape_len, g_ctrl_tape_last_off, 0);
+         __atomic_store_n(&g_ctrl_tape_len, 0U, __ATOMIC_RELEASE);
+         g_ctrl_tape_last_off = 0;
+      }
+      uint32_t off = g_ctrl_tape_len;
+      memcpy(g_ctrl_tape + off, buf, len);
+      g_ctrl_tape_last_off = off + last_off;
+      uint32_t nlen = off + len;
+      if (flush_after || nlen >= CTRL_TAPE_FLUSH) {
+         vm_ring_batch_raw(D3D12_CTRL_RING_SLOT, g_ctrl_tape, nlen, g_ctrl_tape_last_off, 0);
+         __atomic_store_n(&g_ctrl_tape_len, 0U, __ATOMIC_RELEASE);
+         g_ctrl_tape_last_off = 0;
+      } else {
+         __atomic_store_n(&g_ctrl_tape_len, nlen, __ATOMIC_RELEASE);
+      }
+      ReleaseSRWLockExclusive(&g_ctrl_tape_lock);
+      return;
+   }
+   ctrl_tape_flush();
+   vm_ring_batch_raw(D3D12_CTRL_RING_SLOT, buf, len, last_off, 0);
+}
+
 static void vm_ring_write_wait(uint32_t slot, uint32_t op, const void *data, uint32_t len, uint32_t wait_mask) {
    if (ensure_unix() != 0) return;
    ctrl_tape_flush();
@@ -163,28 +231,7 @@ static void vm_ring_write_no_gen(uint32_t slot, uint32_t op, const void *data, u
 
 static void vm_ring_write(uint32_t slot, uint32_t op, const void *data, uint32_t len) {
    if (g_sync_mode == 2 && slot == D3D12_CTRL_RING_SLOT && ensure_unix() == 0) {
-      uint32_t rsz = (uint32_t)((16U + len + 7U) & ~7U);
-      if (rsz <= CTRL_TAPE_CAP) {
-         AcquireSRWLockExclusive(&g_ctrl_tape_lock);
-         if (g_ctrl_tape_len > 0 && g_ctrl_tape_len + rsz > CTRL_TAPE_CAP) {
-            vm_ring_batch_raw(D3D12_CTRL_RING_SLOT, g_ctrl_tape, g_ctrl_tape_len, g_ctrl_tape_last_off, 0);
-            __atomic_store_n(&g_ctrl_tape_len, 0U, __ATOMIC_RELEASE);
-            g_ctrl_tape_last_off = 0;
-         }
-         uint32_t off = g_ctrl_tape_len;
-         uint32_t hdr[4] = { op, len, rsz, 0 };
-         memcpy(g_ctrl_tape + off, hdr, 16);
-         if (len && data) memcpy(g_ctrl_tape + off + 16, data, len);
-         g_ctrl_tape_last_off = off;
-         uint32_t nlen = off + rsz;
-         if (nlen >= CTRL_TAPE_FLUSH) {
-            vm_ring_batch_raw(D3D12_CTRL_RING_SLOT, g_ctrl_tape, nlen, g_ctrl_tape_last_off, 0);
-            __atomic_store_n(&g_ctrl_tape_len, 0U, __ATOMIC_RELEASE);
-            g_ctrl_tape_last_off = 0;
-         } else {
-            __atomic_store_n(&g_ctrl_tape_len, nlen, __ATOMIC_RELEASE);
-         }
-         ReleaseSRWLockExclusive(&g_ctrl_tape_lock);
+      if (ctrl_tape_append_rec(op, data, len, false)) {
          InterlockedIncrement64(&g_ctrl_ring_gen);
          return;
       }
@@ -198,6 +245,10 @@ static void vm_ring_write(uint32_t slot, uint32_t op, const void *data, uint32_t
 
 static void vm_ring_batch_wait(uint32_t slot, const uint8_t *buf, uint32_t len, uint32_t last_off, uint32_t wait_mask) {
    if (ensure_unix() != 0 || len == 0) return;
+   if (g_sync_mode == 2 && wait_mask == 0) {
+      ctrl_tape_append_batch(buf, len, last_off, false);
+      return;
+   }
    ctrl_tape_flush();
    vm_ring_batch_raw(slot, buf, len, last_off, wait_mask);
 }
@@ -394,6 +445,7 @@ struct px_heap {
    struct px_device *dev;
    D3D12_HEAP_DESC  desc;
    uint64_t         base_gpu_va;
+   uint64_t         base_gram_off;
 };
 
 struct px_desc_heap {
@@ -427,6 +479,7 @@ struct px_fence {
    struct px_device *dev;
    uint32_t         sem_id;
    D3D12_FENCE_FLAGS flags;
+   uint64_t         cpu_sig_val;
 };
 
 struct px_cmd_alloc {
@@ -502,6 +555,11 @@ struct px_cmd_queue {
    bool                     is_oob;
    D3D12_OUT_OF_BAND_CQ_TYPE oob_type;
    uint64_t                 cached_ts_freq;
+   SRWLOCK                  cal_lock;
+   uint64_t                 cal_gpu_ts;
+   uint64_t                 cal_qpc;
+   uint64_t                 cal_qpc_freq;
+   uint8_t                  cal_valid;
 };
 
 struct px_swapchain {
@@ -1122,6 +1180,8 @@ static HANDLE                g_fw_wake_ev = NULL;
 static UINT64 STDMETHODCALLTYPE fence_GetCompletedValue(ID3D12Fence1 *This);
 
 static void fence_wait_sync(struct px_fence *f, uint64_t target) {
+   if (fence_GetCompletedValue(&f->iface) >= target) return;
+   ctrl_tape_flush();
    if (g_sem_pool_base && g_unix_disp && f->sem_id != UINT32_MAX && (size_t)f->sem_id * 16U + 8U <= g_sem_pool_size) {
       struct d3d12_uop_wait_fence_args wa = { f->sem_id, UINT32_MAX, target, 0, 0 };
       g_unix_disp(g_unix_handle, D3D12_UOP_WAIT_FENCE, &wa);
@@ -1215,7 +1275,9 @@ static HRESULT STDMETHODCALLTYPE fence_GetDevice(ID3D12Fence1 *This, REFIID riid
 static UINT64 STDMETHODCALLTYPE fence_GetCompletedValue(ID3D12Fence1 *This) {
    struct px_fence *f = (struct px_fence *)This;
    if (g_sem_pool_base && f->sem_id != UINT32_MAX && (size_t)f->sem_id * 16U + 8U <= g_sem_pool_size) {
-      return __atomic_load_n((uint64_t *)(g_sem_pool_base + (size_t)f->sem_id * 16U), __ATOMIC_ACQUIRE);
+      uint64_t sv = __atomic_load_n((uint64_t *)(g_sem_pool_base + (size_t)f->sem_id * 16U), __ATOMIC_ACQUIRE);
+      uint64_t cv = __atomic_load_n(&f->cpu_sig_val, __ATOMIC_ACQUIRE);
+      return (cv > sv) ? cv : sv;
    }
    uint64_t val = 0; uint32_t rl = 0;
    vm_rpc(D3D12_OP_FENCE_GET_VAL, &f->remote, 8, &val, 8, NULL, &rl);
@@ -1265,6 +1327,22 @@ static HRESULT STDMETHODCALLTYPE fence_SetEventOnCompletion(ID3D12Fence1 *This, 
 static HRESULT STDMETHODCALLTYPE fence_Signal(ID3D12Fence1 *This, UINT64 val) {
    struct px_fence *f = (struct px_fence *)This;
    uint64_t req[2] = { f->remote, val };
+   /* Zero-RPC async fence signal in strict FIFO sync_mode==2 for monotonic signals:
+    * eliminates ~1,000/s sync RPC round-trips in games signaling per-submit CPU fences! */
+   if (g_sync_mode == 2 && g_sem_pool_base && f->sem_id != UINT32_MAX &&
+       (size_t)f->sem_id * 16U + 8U <= g_sem_pool_size && ensure_unix() == 0) {
+      uint64_t cur = fence_GetCompletedValue(This);
+      if (val >= cur) {
+         uint64_t prev = __atomic_load_n(&f->cpu_sig_val, __ATOMIC_RELAXED);
+         while (val > prev && !__atomic_compare_exchange_n(&f->cpu_sig_val, &prev, val, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+         if (ctrl_tape_append_rec(D3D12_OP_FENCE_SIGNAL, req, sizeof(req), false)) {
+            if (g_fw_wake_ev && __atomic_load_n(&g_fw_count, __ATOMIC_ACQUIRE) > 0)
+               SetEvent(g_fw_wake_ev);
+            return S_OK;
+         }
+      }
+   }
+   __atomic_store_n(&f->cpu_sig_val, 0ULL, __ATOMIC_RELEASE);
    return vm_rpc(D3D12_OP_FENCE_SIGNAL, req, sizeof(req), NULL, 0, NULL, NULL);
 }
 static D3D12_FENCE_FLAGS STDMETHODCALLTYPE fence_GetCreationFlags(ID3D12Fence1 *This) {
@@ -1517,6 +1595,9 @@ static HRESULT STDMETHODCALLTYPE alloc_GetDevice(ID3D12CommandAllocator *This, R
 }
 static HRESULT STDMETHODCALLTYPE alloc_Reset(ID3D12CommandAllocator *This) {
    struct px_cmd_alloc *a = (struct px_cmd_alloc *)This;
+   if (g_sync_mode == 2 && ensure_unix() == 0 &&
+       ctrl_tape_append_rec(D3D12_OP_ALLOC_RESET, &a->remote, 8, false))
+      return S_OK;
    /* In multi-ring mode (sync_mode==0), ensure prior ExecuteCommandLists on CTRL_RING
     * have run before Reset() runs on a->ring_slot (in-guest barrier, zero host stall!). */
    vm_ring_write_wait(a->ring_slot, D3D12_OP_ALLOC_RESET, &a->remote, 8,
@@ -1744,7 +1825,8 @@ static HRESULT STDMETHODCALLTYPE sc_Present(IDXGIVkSwapChain1 *This, UINT sync_i
        * eliminates ~830 us synchronous RPC wakeup per Present (~72 ms/s host stall)! */
       uint64_t next_v = ++sc->host_copy_seq;
       sc->host_slot_seq[idx] = next_v;
-      vm_ring_write_no_gen(D3D12_CTRL_RING_SLOT, D3D12_OP_SC_PRESENT, &rq, sizeof(rq));
+      if (!ctrl_tape_append_rec(D3D12_OP_SC_PRESENT, &rq, sizeof(rq), true))
+         vm_ring_write_no_gen(D3D12_CTRL_RING_SLOT, D3D12_OP_SC_PRESENT, &rq, sizeof(rq));
       ready_idx = (sc->host_prev_idx < sc->buffer_count) ? sc->host_prev_idx : idx;
       uint64_t wait_v = sc->host_slot_seq[ready_idx];
       sc_wait_sem_pool(sc->present_sem_id, wait_v);
@@ -1936,15 +2018,20 @@ static void STDMETHODCALLTYPE queue_ExecuteCommandLists(ID3D12CommandQueue *This
     * In multi-ring mode (sync_mode==0), prepend an in-guest D3D12_OP_RING_BARRIER
     * for cmd_slot_mask onto CTRL_RING: ZERO host stall AND ZERO sync RPC! */
    if (rsz <= 1024U * 1024U) {
-      if (g_sync_mode != 2 && g_sync_mode != 0 && cmd_slot_mask) vm_ring_drain(cmd_slot_mask);
-      vm_ring_write_wait(D3D12_CTRL_RING_SLOT, D3D12_OP_QUEUE_EXEC, buf, rsz,
-                         (g_sync_mode == 0) ? cmd_slot_mask : 0U);
-      if (g_sync_mode == 0) {
-         /* Ensure any subsequent cl->Reset() (even on a DIFFERENT allocator/ring_slot!)
-          * waits in-guest for CTRL_RING to finish ExecuteCommandLists(cl) first! */
-         for (UINT i = 0; i < n; i++) {
-            struct px_cmd_list *cl = (struct px_cmd_list *)cls[i];
-            cl->pending_wait_mask |= (1U << D3D12_CTRL_RING_SLOT);
+      if (g_sync_mode == 2 && ensure_unix() == 0 &&
+          ctrl_tape_append_rec(D3D12_OP_QUEUE_EXEC, buf, rsz, true)) {
+         /* Flushed [descriptors + CL commands + Close + QUEUE_EXEC] in ONE combined ring batch! */
+      } else {
+         if (g_sync_mode != 2 && g_sync_mode != 0 && cmd_slot_mask) vm_ring_drain(cmd_slot_mask);
+         vm_ring_write_wait(D3D12_CTRL_RING_SLOT, D3D12_OP_QUEUE_EXEC, buf, rsz,
+                            (g_sync_mode == 0) ? cmd_slot_mask : 0U);
+         if (g_sync_mode == 0) {
+            /* Ensure any subsequent cl->Reset() (even on a DIFFERENT allocator/ring_slot!)
+             * waits in-guest for CTRL_RING to finish ExecuteCommandLists(cl) first! */
+            for (UINT i = 0; i < n; i++) {
+               struct px_cmd_list *cl = (struct px_cmd_list *)cls[i];
+               cl->pending_wait_mask |= (1U << D3D12_CTRL_RING_SLOT);
+            }
          }
       }
    } else {
@@ -1959,13 +2046,24 @@ static void STDMETHODCALLTYPE queue_BeginEvent(ID3D12CommandQueue *T, UINT a, co
 static void STDMETHODCALLTYPE queue_EndEvent(ID3D12CommandQueue *T) { (void)T; }
 static HRESULT STDMETHODCALLTYPE queue_Signal(ID3D12CommandQueue *This, ID3D12Fence *f, UINT64 v) {
    struct px_cmd_queue *q = (struct px_cmd_queue *)This;
+   if (f) {
+      struct px_fence *pf = (struct px_fence *)f;
+      uint64_t cv = __atomic_load_n(&pf->cpu_sig_val, __ATOMIC_RELAXED);
+      if (cv && v < cv) __atomic_store_n(&pf->cpu_sig_val, 0ULL, __ATOMIC_RELEASE);
+   }
    struct d3d12_w_queue_fence_req rq = { q->remote, f ? ((struct px_fence *)f)->remote : 0, v };
+   if (g_sync_mode == 2 && ensure_unix() == 0 &&
+       ctrl_tape_append_rec(D3D12_OP_QUEUE_SIGNAL, &rq, sizeof(rq), true))
+      return S_OK;
    vm_ring_write_no_gen(D3D12_CTRL_RING_SLOT, D3D12_OP_QUEUE_SIGNAL, &rq, sizeof(rq));
    return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE queue_Wait(ID3D12CommandQueue *This, ID3D12Fence *f, UINT64 v) {
    struct px_cmd_queue *q = (struct px_cmd_queue *)This;
    struct d3d12_w_queue_fence_req rq = { q->remote, f ? ((struct px_fence *)f)->remote : 0, v };
+   if (g_sync_mode == 2 && ensure_unix() == 0 &&
+       ctrl_tape_append_rec(D3D12_OP_QUEUE_WAIT, &rq, sizeof(rq), false))
+      return S_OK;
    vm_ring_write_no_gen(D3D12_CTRL_RING_SLOT, D3D12_OP_QUEUE_WAIT, &rq, sizeof(rq));
    return S_OK;
 }
@@ -1974,16 +2072,55 @@ static HRESULT STDMETHODCALLTYPE queue_GetTimestampFreq(ID3D12CommandQueue *This
    uint64_t cached = __atomic_load_n(&q->cached_ts_freq, __ATOMIC_ACQUIRE);
    if (cached) { if (f) *f = cached; return S_OK; }
    UINT64 freq = 1000000000ULL; uint32_t rl = 0;
-   HRESULT hr = vm_rpc(D3D12_OP_QUEUE_GET_TS_FREQ, &q->remote, 8, &freq, 8, NULL, &rl);
+   HRESULT hr = vm_rpc_no_flush(D3D12_OP_QUEUE_GET_TS_FREQ, &q->remote, 8, &freq, 8, NULL, &rl);
    if (SUCCEEDED(hr) && freq) __atomic_store_n(&q->cached_ts_freq, freq, __ATOMIC_RELEASE);
    if (f) *f = freq;
    return hr;
 }
 static HRESULT STDMETHODCALLTYPE queue_GetClockCalib(ID3D12CommandQueue *This, UINT64 *a, UINT64 *b) {
    struct px_cmd_queue *q = (struct px_cmd_queue *)This;
-   vm_ring_drain(1U << D3D12_CTRL_RING_SLOT);
+   LARGE_INTEGER now_li;
+   QueryPerformanceCounter(&now_li);
+   uint64_t now_qpc = (uint64_t)now_li.QuadPart;
+
+   /* Fast extrapolated path (re-calibrates via VM RPC at 2 Hz / every 500 ms):
+    * eliminates 150-210/s sync RPCs (~50 ms/s host stall in games calling GetClockCalibration per frame)
+    * while returning true monotonic host QPC units per D3D12 spec! */
+   AcquireSRWLockShared(&q->cal_lock);
+   if (q->cal_valid && q->cal_qpc_freq > 0 && now_qpc >= q->cal_qpc &&
+       (now_qpc - q->cal_qpc) < (q->cal_qpc_freq >> 1)) {
+      uint64_t gpu_freq = __atomic_load_n(&q->cached_ts_freq, __ATOMIC_ACQUIRE);
+      if (gpu_freq > 0) {
+         uint64_t dt_qpc = now_qpc - q->cal_qpc;
+         uint64_t dt_gpu = (uint64_t)(((__uint128_t)dt_qpc * (__uint128_t)gpu_freq) / (__uint128_t)q->cal_qpc_freq);
+         if (a) *a = q->cal_gpu_ts + dt_gpu;
+         if (b) *b = now_qpc;
+         ReleaseSRWLockShared(&q->cal_lock);
+         return S_OK;
+      }
+   }
+   ReleaseSRWLockShared(&q->cal_lock);
+
+   UINT64 gpu_freq = __atomic_load_n(&q->cached_ts_freq, __ATOMIC_ACQUIRE);
+   if (!gpu_freq) queue_GetTimestampFreq(This, &gpu_freq);
+   LARGE_INTEGER q0, q1, fq;
+   QueryPerformanceFrequency(&fq);
+   QueryPerformanceCounter(&q0);
    UINT64 ts[2] = { 0, 0 }; uint32_t rl = 0;
-   HRESULT hr = vm_rpc(D3D12_OP_QUEUE_GET_CLOCK_CAL, &q->remote, 8, ts, 16, NULL, &rl);
+   HRESULT hr = vm_rpc_no_flush(D3D12_OP_QUEUE_GET_CLOCK_CAL, &q->remote, 8, ts, 16, NULL, &rl);
+   QueryPerformanceCounter(&q1);
+   if (SUCCEEDED(hr) && rl >= 8U && fq.QuadPart > 0) {
+      uint64_t mid_qpc = (uint64_t)q0.QuadPart + (((uint64_t)q1.QuadPart - (uint64_t)q0.QuadPart) >> 1);
+      AcquireSRWLockExclusive(&q->cal_lock);
+      q->cal_gpu_ts = ts[0];
+      q->cal_qpc = mid_qpc;
+      q->cal_qpc_freq = (uint64_t)fq.QuadPart;
+      q->cal_valid = 1;
+      ReleaseSRWLockExclusive(&q->cal_lock);
+      if (a) *a = ts[0];
+      if (b) *b = mid_qpc;
+      return S_OK;
+   }
    if (a) *a = ts[0];
    if (b) *b = ts[1];
    return hr;

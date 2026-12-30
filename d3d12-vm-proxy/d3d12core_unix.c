@@ -385,6 +385,13 @@ static int ensure_connected(void) {
       g_st.sem_pool_size = 4096U * 16U + 4096U;
       g_st.sem_epoch_off = 4096U * 16U;
    }
+   if (g_st.direct_ctrl) {
+      const char *pe = getenv("NV_D3D12_PROF");
+      if (pe && pe[0] == '1') {
+         struct nvk_vkd_direct_ctrl_hdr *ctrl = (struct nvk_vkd_direct_ctrl_hdr *)g_st.direct_ctrl;
+         __atomic_fetch_or(&ctrl->prof_flags, 1U, __ATOMIC_RELEASE);
+      }
+   }
 
    const char *sa = getenv("NV_D3D12_SYNC_ALL");
    g_st.sync_mode = sa ? atoi(sa) : 2;

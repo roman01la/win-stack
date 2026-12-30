@@ -630,7 +630,8 @@ struct d3d12_w_create_heap_req {
 
 struct d3d12_w_create_heap_resp {
    uint64_t heap_handle;
-   uint64_t base_gpu_va;      /* non-zero for DEFAULT heaps allowing buffers: placed buffer VA = base_gpu_va + offset */
+   uint64_t base_gpu_va;      /* non-zero for heaps allowing buffers: placed buffer VA = base_gpu_va + offset */
+   uint64_t base_gram_off;    /* UINT64_MAX for GPU-only heaps; CMA offset for CPU-visible heaps (UPLOAD/READBACK/CUSTOM) */
 };
 
 struct d3d12_w_create_placed_res_req {

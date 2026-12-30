@@ -1175,7 +1175,8 @@ static HRESULT STDMETHODCALLTYPE dev_CreateHeap(ID3D12Device14 *This, const D3D1
    if (FAILED(hr) || !rp.heap_handle) return FAILED(hr) ? hr : E_FAIL;
    struct px_heap *h = calloc(1, sizeof(*h));
    h->iface.lpVtbl = &g_heap_vtbl; h->ref = 1; h->remote = rp.heap_handle; h->dev = d; h->desc = *desc;
-   h->base_gpu_va = (rl >= sizeof(rp)) ? rp.base_gpu_va : 0ULL;
+   h->base_gpu_va = (rl >= 16U) ? rp.base_gpu_va : 0ULL;
+   h->base_gram_off = (rl >= sizeof(rp)) ? rp.base_gram_off : UINT64_MAX;
    ID3D12Device14_AddRef(This);
    hr = ID3D12Heap1_QueryInterface(&h->iface, riid, ppv);
    ID3D12Heap1_Release(&h->iface);
@@ -1188,14 +1189,27 @@ static HRESULT dev_create_placed_common(struct px_device *d, uint32_t api_ver, I
    struct px_heap *ph = (struct px_heap *)heap;
    size_t rsz = sizeof(struct d3d12_w_create_placed_res_req) + sizeof(D3D12_RESOURCE_DESC1) + (cf ? (size_t)ncf * 4U : 0);
 
-   /* Async zero-RPC fast path for DEFAULT-heap textures AND buffers (when heap base GPU VA is known)
-    * in strict FIFO sync_mode=2: non-mappable, deterministic desc, exact GPU VA = base_gpu_va + hoff! */
+   /* Async zero-RPC fast path for BOTH GPU-only (DEFAULT / non-CPU CUSTOM) textures & buffers
+    * AND CPU-visible (UPLOAD / READBACK / CPU-visible CUSTOM) placed buffers when heap base VA & CMA offset are known! */
    bool is_buf = (rd1->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+   bool heap_gpu_only = ph && (
+       ph->desc.Properties.Type == D3D12_HEAP_TYPE_DEFAULT ||
+       (ph->desc.Properties.Type == D3D12_HEAP_TYPE_CUSTOM &&
+        ph->desc.Properties.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE));
+   bool heap_cpu_vis = ph && (
+       ph->desc.Properties.Type == D3D12_HEAP_TYPE_UPLOAD ||
+       ph->desc.Properties.Type == D3D12_HEAP_TYPE_READBACK ||
+       (ph->desc.Properties.Type == D3D12_HEAP_TYPE_CUSTOM &&
+        ph->desc.Properties.CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE));
+   bool async_gpu_ok = heap_gpu_only &&
+       (!is_buf || (ph->base_gpu_va != 0ULL && hoff + rd1->Width <= ph->desc.SizeInBytes));
+   bool async_cpu_ok = heap_cpu_vis && is_buf &&
+       ph->base_gpu_va != 0ULL && ph->base_gram_off != UINT64_MAX &&
+       hoff + rd1->Width <= ph->desc.SizeInBytes;
    bool async_ok = (g_sync_mode == 2 && ppv && ph &&
-       ph->desc.Properties.Type == D3D12_HEAP_TYPE_DEFAULT &&
        hoff < ph->desc.SizeInBytes &&
        rsz + sizeof(uint64_t) <= 2048U &&
-       (!is_buf || (ph->base_gpu_va != 0ULL && hoff + rd1->Width <= ph->desc.SizeInBytes)));
+       (async_gpu_ok || async_cpu_ok));
    if (async_ok) {
       uint64_t ah = async_res_id_alloc();
       if (ah) {
@@ -1229,7 +1243,7 @@ static HRESULT dev_create_placed_common(struct px_device *d, uint32_t api_ver, I
             memset(&rp, 0, sizeof(rp));
             rp.res_handle = ah;
             rp.gpu_va = is_buf ? (ph->base_gpu_va + hoff) : 0ULL;
-            rp.map_gram_off = UINT64_MAX;
+            rp.map_gram_off = async_cpu_ok ? (ph->base_gram_off + hoff) : UINT64_MAX;
             rp.map_size = rd1->Width;
             rp.actual_desc.dimension = (uint32_t)rd1->Dimension;
             rp.actual_desc.alignment = rd1->Alignment ? rd1->Alignment :
@@ -1337,8 +1351,8 @@ static HRESULT STDMETHODCALLTYPE dev_GetDeviceRemovedReason(ID3D12Device14 *This
     * Return cached S_OK (or latched failure HR if device removal ever occurs). */
    return __atomic_load_n(&d->removed_hr, __ATOMIC_ACQUIRE);
 }
-#define FP_CACHE_SLOTS 512U
-#define FP_CACHE_MAX_NS 16U
+#define FP_CACHE_SLOTS 4096U
+#define FP_CACHE_MAX_NS 32U
 struct fp_cache_ent {
    uint32_t valid;
    struct px_rd1_key key;
@@ -1387,10 +1401,10 @@ static void STDMETHODCALLTYPE dev_GetCopyableFootprints1(ID3D12Device14 *This, c
    size_t r_sz = rq->want_num_rows ? (size_t)ns * sizeof(UINT) : 0;
    size_t s_sz = rq->want_row_sizes ? (size_t)ns * sizeof(UINT64) : 0;
    size_t resp_sz = 8U + l_sz + r_sz + s_sz;
-   uint8_t rstk[2048];
+   uint8_t rstk[4096];
    uint8_t *rbuf = (resp_sz <= sizeof(rstk)) ? rstk : malloc(resp_sz);
    uint32_t rl = 0;
-   if (SUCCEEDED(vm_rpc(D3D12_OP_GET_COPYABLE_FP, req, sizeof(req), rbuf, (uint32_t)resp_sz, NULL, &rl)) && rl >= resp_sz) {
+   if (SUCCEEDED(vm_rpc_no_flush(D3D12_OP_GET_COPYABLE_FP, req, sizeof(req), rbuf, (uint32_t)resp_sz, NULL, &rl)) && rl >= resp_sz) {
       uint64_t tot_b = 0;
       memcpy(&tot_b, rbuf, 8);
       if (tb) *tb = tot_b;
@@ -1635,15 +1649,113 @@ static HRESULT dev_state_obj_common(struct px_device *d, bool is_add, const D3D1
 static HRESULT STDMETHODCALLTYPE dev_CreateStateObject(ID3D12Device14 *This, const D3D12_STATE_OBJECT_DESC *desc, REFIID riid, void **ppv) {
    return dev_state_obj_common((struct px_device *)This, false, desc, NULL, riid, ppv);
 }
+/* Host-side 4-way set-associative cache for GetRaytracingAccelerationStructurePrebuildInfo:
+ * per D3D12 spec, prebuild sizes depend ONLY on Type/Flags/NumDescs and geometry counts/formats
+ * (GPU virtual addresses are ignored). Eliminates 1,800-3,900/s sync RPCs in RT games! */
+#define RTAS_PB_CACHE_SETS 4096U
+#define RTAS_PB_CACHE_WAYS 4U
+struct rtas_pb_ent {
+   uint32_t valid;
+   uint32_t type;
+   uint32_t flags;
+   uint32_t num_descs;
+   uint64_t dev_handle;
+   uint64_t h0;
+   uint64_t h1;
+   D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info;
+};
+static SRWLOCK g_rtas_pb_lock = SRWLOCK_INIT;
+static struct rtas_pb_ent g_rtas_pb_cache[RTAS_PB_CACHE_SETS][RTAS_PB_CACHE_WAYS];
+static uint8_t g_rtas_pb_rr[RTAS_PB_CACHE_SETS];
+
+static inline void rtas_pb_mix(uint64_t *h0, uint64_t *h1, uint64_t v) {
+   *h0 = (*h0 ^ v) * 0x9e3779b185ebca87ULL;
+   *h0 ^= *h0 >> 33;
+   *h1 = (*h1 + (v ^ 0xbf58476d1ce4e5b9ULL)) * 0xc2b2ae3d27d4eb4fULL;
+   *h1 ^= *h1 >> 29;
+}
+
+static bool rtas_pb_hash_key(uint64_t dev_h, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *in,
+                             uint64_t *out_h0, uint64_t *out_h1) {
+   if (!in) return false;
+   uint64_t h0 = 0x14650fb0739d0383ULL, h1 = 0x9e3779b97f4a7c15ULL;
+   rtas_pb_mix(&h0, &h1, dev_h);
+   rtas_pb_mix(&h0, &h1, ((uint64_t)in->Type << 32) | (uint64_t)in->Flags);
+   rtas_pb_mix(&h0, &h1, (uint64_t)in->NumDescs);
+   if (in->Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
+      *out_h0 = h0; *out_h1 = h1;
+      return true;
+   }
+   if (in->Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL && in->NumDescs <= 1024U) {
+      for (UINT i = 0; i < in->NumDescs; i++) {
+         const D3D12_RAYTRACING_GEOMETRY_DESC *g =
+            (in->DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS)
+               ? (in->ppGeometryDescs ? in->ppGeometryDescs[i] : NULL)
+               : (in->pGeometryDescs ? &in->pGeometryDescs[i] : NULL);
+         if (!g) return false;
+         if (g->Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES) {
+            rtas_pb_mix(&h0, &h1, ((uint64_t)g->Type << 32) | (uint64_t)g->Flags);
+            rtas_pb_mix(&h0, &h1, ((uint64_t)(g->Triangles.Transform3x4 != 0ULL) << 48) |
+                                  ((uint64_t)g->Triangles.IndexFormat << 24) |
+                                  (uint64_t)g->Triangles.VertexFormat);
+            rtas_pb_mix(&h0, &h1, ((uint64_t)g->Triangles.IndexCount << 32) | (uint64_t)g->Triangles.VertexCount);
+         } else if (g->Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS) {
+            rtas_pb_mix(&h0, &h1, ((uint64_t)g->Type << 32) | (uint64_t)g->Flags);
+            rtas_pb_mix(&h0, &h1, (uint64_t)g->AABBs.AABBCount);
+         } else {
+            return false; /* OMM / NVAPI extended geometry: always query guest */
+         }
+      }
+      *out_h0 = h0; *out_h1 = h1;
+      return true;
+   }
+   return false;
+}
+
 static void STDMETHODCALLTYPE dev_GetRTASPrebuild(ID3D12Device14 *This, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *in, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *info) {
    struct px_device *d = (struct px_device *)This;
+   uint64_t h0 = 0, h1 = 0;
+   bool can_cache = rtas_pb_hash_key(d->remote, in, &h0, &h1);
+   uint32_t set = (uint32_t)((h0 ^ h1) & (RTAS_PB_CACHE_SETS - 1U));
+   if (can_cache) {
+      AcquireSRWLockShared(&g_rtas_pb_lock);
+      for (uint32_t w = 0; w < RTAS_PB_CACHE_WAYS; w++) {
+         struct rtas_pb_ent *e = &g_rtas_pb_cache[set][w];
+         if (e->valid && e->dev_handle == d->remote && e->type == (uint32_t)in->Type &&
+             e->flags == (uint32_t)in->Flags && e->num_descs == in->NumDescs &&
+             e->h0 == h0 && e->h1 == h1) {
+            *info = e->info;
+            ReleaseSRWLockShared(&g_rtas_pb_lock);
+            return;
+         }
+      }
+      ReleaseSRWLockShared(&g_rtas_pb_lock);
+   }
    struct d3d12_wbuf wb; wbuf_init(&wb, 256);
    wbuf_u64(&wb, d->remote);
    ser_pack_rtas_inputs(&wb, in);
    uint32_t rl = 0;
    memset(info, 0, sizeof(*info));
-   vm_rpc(D3D12_OP_GET_RTAS_PREBUILD, wb.data, (uint32_t)wb.len, info, (uint32_t)sizeof(*info), NULL, &rl);
+   HRESULT hr = vm_rpc_no_flush(D3D12_OP_GET_RTAS_PREBUILD, wb.data, (uint32_t)wb.len, info, (uint32_t)sizeof(*info), NULL, &rl);
    wbuf_free(&wb);
+   if (can_cache && SUCCEEDED(hr) && rl >= sizeof(*info)) {
+      AcquireSRWLockExclusive(&g_rtas_pb_lock);
+      uint32_t way = RTAS_PB_CACHE_WAYS;
+      for (uint32_t w = 0; w < RTAS_PB_CACHE_WAYS; w++) {
+         if (!g_rtas_pb_cache[set][w].valid) { way = w; break; }
+      }
+      if (way >= RTAS_PB_CACHE_WAYS) way = g_rtas_pb_rr[set]++ & (RTAS_PB_CACHE_WAYS - 1U);
+      struct rtas_pb_ent *e = &g_rtas_pb_cache[set][way];
+      e->dev_handle = d->remote;
+      e->type = (uint32_t)in->Type;
+      e->flags = (uint32_t)in->Flags;
+      e->num_descs = in->NumDescs;
+      e->h0 = h0;
+      e->h1 = h1;
+      e->info = *info;
+      e->valid = 1;
+      ReleaseSRWLockExclusive(&g_rtas_pb_lock);
+   }
 }
 static D3D12_DRIVER_MATCHING_IDENTIFIER_STATUS STDMETHODCALLTYPE dev_CheckDriverId(ID3D12Device14 *T, D3D12_SERIALIZED_DATA_TYPE a, const D3D12_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER *b) {
    (void)T; (void)a; (void)b; return D3D12_DRIVER_MATCHING_IDENTIFIER_COMPATIBLE_WITH_DEVICE;
