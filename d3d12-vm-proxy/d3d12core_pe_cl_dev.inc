@@ -693,7 +693,8 @@ static HRESULT STDMETHODCALLTYPE clext_LaunchCubinShader(
 static BOOL STDMETHODCALLTYPE clext_VerifyOMM(ID3D12GraphicsCommandListExt2 *This, D3D12_GPU_VIRTUAL_ADDRESS va) {
    struct px_cmd_list *c = cl_from_ext(This);
    if (!va) return FALSE;
-   vm_ring_drain(1U << D3D12_CTRL_RING_SLOT);
+   cl_flush_tape(c);
+   vm_ring_drain(D3D12_ALL_RING_MASK);
    uint64_t req[2] = { c->remote, (uint64_t)va };
    uint32_t ok = 0, rl = 0;
    if (SUCCEEDED(vm_rpc(D3D12_OP_EXT_VERIFY_OMM, req, sizeof(req), &ok, 4, NULL, &rl)) && rl >= 4)

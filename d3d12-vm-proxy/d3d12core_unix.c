@@ -699,12 +699,11 @@ static NTSTATUS uop_ring_batch(void *raw) {
 static NTSTATUS uop_ring_drain(void *raw) {
    struct d3d12_uop_ring_drain_args *a = (struct d3d12_uop_ring_drain_args *)raw;
    if (!g_st.ring_slab || g_st.sync_mode == 1) { a->status = 0; return STATUS_SUCCESS; }
-   /* In single-FIFO mode (sync_mode==2), cl_flush_tape's CTRL_RING-only drain is
-    * redundant because the batch itself appends strictly after prior CTRL ops on slot 15! */
-   if (g_st.sync_mode == 2 && a->slot_mask == (1U << (NVK_VKD_TOTAL_RING_SLOTS - 1U))) {
-      a->status = 0;
-      return STATUS_SUCCESS;
-   }
+   /* NOTE: In sync_mode==2, NEVER skip draining slot 15 here! Synchronous RPCs
+    * (EXT_CREATE_UAV_CAP, EXT_GET_CUDA_*, res_Map, queue_UpdateTileMappings, etc.)
+    * execute on direct-SHM RPC channels concurrently with slot 15 and rely on
+    * vm_ring_drain(1U << D3D12_CTRL_RING_SLOT) to wait until prior async placed
+    * resource creations and descriptor writes on slot 15 have completed! */
    uint32_t mask = (g_st.sync_mode == 2)
       ? (1U << (NVK_VKD_TOTAL_RING_SLOTS - 1U))
       : (a->slot_mask & ((1U << NVK_VKD_TOTAL_RING_SLOTS) - 1U));

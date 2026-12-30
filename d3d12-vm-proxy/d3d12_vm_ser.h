@@ -544,8 +544,36 @@ static inline bool ser_unpack_pso_stream(struct d3d12_rbuf *r, struct d3d12_aren
 }
 
 /* ============================================================================
- * 3. D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS (DXR / Lumen HWRT)
+ * 3. D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS (DXR / OMM / NVAPI)
  * ============================================================================ */
+#define D3D12_SER_GEOM_TYPE_SPHERES_NVAPI 0x10de0004U
+#define D3D12_SER_GEOM_TYPE_LSS_NVAPI     0x10de0005U
+
+struct d3d12_ser_nvapi_spheres_desc {
+   UINT VertexCount;
+   UINT IndexCount;
+   D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE VertexPositionBuffer;
+   DXGI_FORMAT VertexPositionFormat;
+   D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE VertexRadiusBuffer;
+   DXGI_FORMAT VertexRadiusFormat;
+   D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE IndexBuffer;
+   DXGI_FORMAT IndexFormat;
+};
+
+struct d3d12_ser_nvapi_lss_desc {
+   UINT VertexCount;
+   UINT IndexCount;
+   UINT PrimitiveCount;
+   D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE VertexPositionBuffer;
+   DXGI_FORMAT VertexPositionFormat;
+   D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE VertexRadiusBuffer;
+   DXGI_FORMAT VertexRadiusFormat;
+   D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE IndexBuffer;
+   DXGI_FORMAT IndexFormat;
+   UINT EndcapMode;
+   UINT PrimitiveFormat;
+};
+
 static inline void ser_pack_rtas_inputs(struct d3d12_wbuf *b,
                                         const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *in)
 {
@@ -561,6 +589,33 @@ static inline void ser_pack_rtas_inputs(struct d3d12_wbuf *b,
             (in->DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS)
                ? in->ppGeometryDescs[i] : &in->pGeometryDescs[i];
          wbuf_bytes(b, g, sizeof(*g));
+         if (g->Type == D3D12_RAYTRACING_GEOMETRY_TYPE_OMM_TRIANGLES) {
+            uint32_t has_t = g->OmmTriangles.pTriangles ? 1U : 0U;
+            uint32_t has_l = g->OmmTriangles.pOmmLinkage ? 1U : 0U;
+            wbuf_u32(b, has_t);
+            if (has_t) wbuf_bytes(b, g->OmmTriangles.pTriangles, sizeof(D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC));
+            wbuf_u32(b, has_l);
+            if (has_l) wbuf_bytes(b, g->OmmTriangles.pOmmLinkage, sizeof(D3D12_RAYTRACING_GEOMETRY_OMM_LINKAGE_DESC));
+         } else if ((uint32_t)g->Type == D3D12_SER_GEOM_TYPE_SPHERES_NVAPI) {
+            const void *sp = g->OmmTriangles.pTriangles;
+            wbuf_u32(b, sp ? 1U : 0U);
+            if (sp) wbuf_bytes(b, sp, sizeof(struct d3d12_ser_nvapi_spheres_desc));
+         } else if ((uint32_t)g->Type == D3D12_SER_GEOM_TYPE_LSS_NVAPI) {
+            const void *lp = g->OmmTriangles.pTriangles;
+            wbuf_u32(b, lp ? 1U : 0U);
+            if (lp) wbuf_bytes(b, lp, sizeof(struct d3d12_ser_nvapi_lss_desc));
+         }
+      }
+   } else if (in->Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_ARRAY) {
+      const D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_DESC *od = in->pOpacityMicromapArrayDesc;
+      wbuf_u32(b, od ? 1U : 0U);
+      if (od) {
+         UINT n = od->pOmmHistogram ? od->NumOmmHistogramEntries : 0U;
+         wbuf_u32(b, n);
+         wbuf_u64(b, od->InputBuffer);
+         wbuf_u64(b, od->PerOmmDescs.StartAddress);
+         wbuf_u64(b, od->PerOmmDescs.StrideInBytes);
+         if (n) wbuf_bytes(b, od->pOmmHistogram, (size_t)n * sizeof(D3D12_RAYTRACING_OPACITY_MICROMAP_HISTOGRAM_ENTRY));
       }
    }
 }
@@ -582,8 +637,70 @@ static inline bool ser_unpack_rtas_inputs(struct d3d12_rbuf *r, struct d3d12_are
          D3D12_RAYTRACING_GEOMETRY_DESC *gs = (D3D12_RAYTRACING_GEOMETRY_DESC *)
             arena_alloc(a, (size_t)out->NumDescs * sizeof(*gs));
          if (!gs) return false;
-         rbuf_bytes(r, gs, (size_t)out->NumDescs * sizeof(*gs));
+         for (UINT i = 0; i < out->NumDescs; i++) {
+            rbuf_bytes(r, &gs[i], sizeof(gs[i]));
+            if (r->err) return false;
+            if (gs[i].Type == D3D12_RAYTRACING_GEOMETRY_TYPE_OMM_TRIANGLES) {
+               gs[i].OmmTriangles.pTriangles = NULL;
+               gs[i].OmmTriangles.pOmmLinkage = NULL;
+               uint32_t has_t = rbuf_u32(r);
+               if (has_t) {
+                  D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC *tp =
+                     (D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC *)arena_alloc(a, sizeof(*tp));
+                  if (!tp) return false;
+                  rbuf_bytes(r, tp, sizeof(*tp));
+                  gs[i].OmmTriangles.pTriangles = tp;
+               }
+               uint32_t has_l = rbuf_u32(r);
+               if (has_l) {
+                  D3D12_RAYTRACING_GEOMETRY_OMM_LINKAGE_DESC *lp =
+                     (D3D12_RAYTRACING_GEOMETRY_OMM_LINKAGE_DESC *)arena_alloc(a, sizeof(*lp));
+                  if (!lp) return false;
+                  rbuf_bytes(r, lp, sizeof(*lp));
+                  gs[i].OmmTriangles.pOmmLinkage = lp;
+               }
+            } else if ((uint32_t)gs[i].Type == D3D12_SER_GEOM_TYPE_SPHERES_NVAPI) {
+               gs[i].OmmTriangles.pTriangles = NULL;
+               uint32_t has_s = rbuf_u32(r);
+               if (has_s) {
+                  void *sp = arena_alloc(a, sizeof(struct d3d12_ser_nvapi_spheres_desc));
+                  if (!sp) return false;
+                  rbuf_bytes(r, sp, sizeof(struct d3d12_ser_nvapi_spheres_desc));
+                  gs[i].OmmTriangles.pTriangles = (const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC *)sp;
+               }
+            } else if ((uint32_t)gs[i].Type == D3D12_SER_GEOM_TYPE_LSS_NVAPI) {
+               gs[i].OmmTriangles.pTriangles = NULL;
+               uint32_t has_l = rbuf_u32(r);
+               if (has_l) {
+                  void *lp = arena_alloc(a, sizeof(struct d3d12_ser_nvapi_lss_desc));
+                  if (!lp) return false;
+                  rbuf_bytes(r, lp, sizeof(struct d3d12_ser_nvapi_lss_desc));
+                  gs[i].OmmTriangles.pTriangles = (const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC *)lp;
+               }
+            }
+         }
          out->pGeometryDescs = gs;
+      }
+   } else if (out->Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_ARRAY) {
+      uint32_t has_od = rbuf_u32(r);
+      if (has_od) {
+         D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_DESC *od =
+            (D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_DESC *)arena_alloc(a, sizeof(*od));
+         if (!od) return false;
+         memset(od, 0, sizeof(*od));
+         od->NumOmmHistogramEntries = rbuf_u32(r);
+         od->InputBuffer = rbuf_u64(r);
+         od->PerOmmDescs.StartAddress = rbuf_u64(r);
+         od->PerOmmDescs.StrideInBytes = rbuf_u64(r);
+         if (od->NumOmmHistogramEntries) {
+            size_t hsz = (size_t)od->NumOmmHistogramEntries * sizeof(D3D12_RAYTRACING_OPACITY_MICROMAP_HISTOGRAM_ENTRY);
+            D3D12_RAYTRACING_OPACITY_MICROMAP_HISTOGRAM_ENTRY *hs =
+               (D3D12_RAYTRACING_OPACITY_MICROMAP_HISTOGRAM_ENTRY *)arena_alloc(a, hsz);
+            if (!hs) return false;
+            rbuf_bytes(r, hs, hsz);
+            od->pOmmHistogram = hs;
+         }
+         out->pOpacityMicromapArrayDesc = od;
       }
    }
    return !r->err;

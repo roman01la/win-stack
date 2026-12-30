@@ -85,14 +85,16 @@ export MESA_DISK_CACHE_DATABASE="${MESA_DISK_CACHE_DATABASE:-1}"
 export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-4G}"
 export DXVK_ENABLE_NVAPI="${DXVK_ENABLE_NVAPI:-1}"
 export DXVK_NVAPI_ALLOW_OTHER_DRIVERS="${DXVK_NVAPI_ALLOW_OTHER_DRIVERS:-1}"
-# Report GB200 (Blackwell sm_120) on official NVIDIA 620.85.02 so DLSS 4 FG
-# (nvngx_dlssg.dll) selects native sm_120 cubins; keep AD100 for default Mesa NVK.
+# Report GB200 (Blackwell sm_120) and real NVIDIA 620.85 driver version on official
+# NVIDIA 620.85.02 so DLSS 4 SR/RR2/FG select native sm_120 cubins and Preset_F;
+# keep AD100 + synthetic driver version only for Mesa NVK.
 if [[ "$NVK_BACKEND" == "nvidia-linux" ]]; then
     export DXVK_NVAPI_GPU_ARCH="${DXVK_NVAPI_GPU_ARCH:-GB200}"
+    export DXVK_NVAPI_D3D12_NV_SHADER_EXTN="${DXVK_NVAPI_D3D12_NV_SHADER_EXTN:-1}"
 else
     export DXVK_NVAPI_GPU_ARCH="${DXVK_NVAPI_GPU_ARCH:-AD100}"
+    export DXVK_NVAPI_DRIVER_VERSION="${DXVK_NVAPI_DRIVER_VERSION:-57283}"
 fi
-export DXVK_NVAPI_DRIVER_VERSION="${DXVK_NVAPI_DRIVER_VERSION:-57283}"
 export NVK_EXPERIMENTAL="${NVK_EXPERIMENTAL:-dlss,dlss_backwards_compat}"
 export NVK_PTXJIT_CMD="${NVK_PTXJIT_CMD:-$WIN_STACK/ptxjit/nvk-ptxjit}"
 export NVK_CUBIN_CACHE_DIR="${NVK_CUBIN_CACHE_DIR:-$HOME/.cache/mesa_shader_cache}"
