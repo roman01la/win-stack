@@ -62,6 +62,7 @@ enum nvk_vkd_op {
    NVK_VKD_OP_DRAIN_RING_SYNC          = 23,
    NVK_VKD_OP_SETUP_DIRECT_BRIDGE      = 24,
    NVK_VKD_OP_WAKE_GUEST               = 25,
+   NVK_VKD_OP_SET_APP_CACHE            = 26,
 
    /* Host bridge introspection for zero-IPC client fast paths */
    NVK_VKD_OP_BRIDGE_QUERY_DEVICE      = 30,

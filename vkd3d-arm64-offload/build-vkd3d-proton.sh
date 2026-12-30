@@ -297,19 +297,4 @@ $CXX -arch arm64 -mmacosx-version-min=15.0 -isysroot "$SDK" -dynamiclib \
 codesign --force --sign - --timestamp=none "$HOST_DYLIB"
 lipo -info "$HOST_DYLIB"
 nm -gU "$HOST_DYLIB" | grep vkd3d_arm64_host_compile_dxil
-
-# 5. Cross-compile x64 VKD3D-Proton 3.2 (d3d12.dll, d3d12core.dll, libvkd3d-shader.a)
-echo "[build-vkd3d] Cross-compiling x64 VKD3D-Proton 3.2..."
-export PATH="$TOOLS_DIR:$PATH"
-if [ ! -f "$CROSS_BUILD/build.ninja" ]; then
-    meson setup "$CROSS_BUILD" "$VKD3D_SRC" \
-        --cross-file "$VKD3D_SRC/build-win64.txt" \
-        --buildtype release \
-        -Db_ndebug=true \
-        -Denable_tests=false \
-        -Denable_extras=false \
-        -Dc_args="-O3 -march=x86-64-v3 -mavx2 -mbmi2 -I$HERE" \
-        -Dcpp_args="-O3 -march=x86-64-v3 -mavx2 -mbmi2"
-fi
-ninja -C "$CROSS_BUILD" -j "$NCPU"
 echo "[build-vkd3d] DONE."

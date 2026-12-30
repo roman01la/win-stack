@@ -7,7 +7,6 @@ MESA_INC      ?= $(abspath ../../mesa-nvk-macos/include)
 VKD3D_BLD_INC ?= $(abspath ../../nvidia-linux-icd/build/vkd3d-arm64-linux/include)
 VKD3D_SRC_INC ?= $(abspath ../vkd3d-arm64-offload/build/vkd3d-proton-src/include)
 PE_CFLAGS  := -O2 -Wall -Wextra -Wno-unused-parameter -Wno-discarded-qualifiers -I$(VKD3D_BLD_INC) -I$(VKD3D_SRC_INC)
-ORIG_DLLS  := $(abspath ../sikarugir-rtx5070-dlls)
 VM_DLLS    := $(abspath ../d3d12-vm-dlls)
 
 .PHONY: all install clean
@@ -17,12 +16,12 @@ all: $(BUILD)/d3d12core.so $(BUILD)/d3d12core.dll $(BUILD)/d3d12.dll
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/d3d12core.so: d3d12core_unix.c d3d12_vm_proto.h $(THUNK_DIR)/vk_thunk_proto.h $(THUNK_DIR)/vk_thunk_ring.h $(THUNK_DIR)/build/vk_thunk_metal.o $(THUNK_DIR)/build/vk_thunk_hud.o | $(BUILD)
+$(BUILD)/d3d12core.so: d3d12core_unix.c d3d12_vm_proto.h $(THUNK_DIR)/vk_thunk_proto.h $(THUNK_DIR)/vk_thunk_ring.h $(THUNK_DIR)/build/vk_thunk_metal.o $(THUNK_DIR)/build/vk_thunk_hud.o $(THUNK_DIR)/build/vk_thunk_mac_fg.o | $(BUILD)
 	$(UNIX_CC) -arch x86_64 -O2 -std=c11 -mmacosx-version-min=15.0 -isysroot $(SDK) \
 	  -I$(MESA_INC) -Wall -Wextra -Wno-unused-parameter -Wno-gnu-variable-sized-type-not-at-end \
 	  -dynamiclib -install_name d3d12core.so \
-	  d3d12core_unix.c $(THUNK_DIR)/build/vk_thunk_metal.o $(THUNK_DIR)/build/vk_thunk_hud.o \
-	  -framework Metal -framework QuartzCore -framework Foundation -framework CoreGraphics -framework CoreText -framework IOKit \
+	  d3d12core_unix.c $(THUNK_DIR)/build/vk_thunk_metal.o $(THUNK_DIR)/build/vk_thunk_hud.o $(THUNK_DIR)/build/vk_thunk_mac_fg.o \
+	  -framework AppKit -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework CoreGraphics -framework CoreText -framework IOKit \
 	  -lpthread -o $@
 	codesign --force --sign - --timestamp=none $@
 
@@ -38,21 +37,9 @@ $(BUILD)/d3d12.dll: d3d12_pe.c d3d12.def $(BUILD)/d3d12core.dll | $(BUILD)
 
 install: all
 	mkdir -p $(VM_DLLS)/x86_64-windows $(VM_DLLS)/x86_64-unix
-	for f in $(ORIG_DLLS)/x86_64-windows/*; do \
-	  bn=$$(basename "$$f"); \
-	  if [ "$$bn" != "d3d12.dll" ] && [ "$$bn" != "d3d12core.dll" ]; then \
-	    ln -sf "$$f" "$(VM_DLLS)/x86_64-windows/$$bn"; \
-	  fi; \
-	done
-	for f in $(ORIG_DLLS)/x86_64-unix/*; do \
-	  bn=$$(basename "$$f"); \
-	  if [ "$$bn" != "d3d12core.so" ]; then \
-	    ln -sf "$$f" "$(VM_DLLS)/x86_64-unix/$$bn"; \
-	  fi; \
-	done
 	cp $(BUILD)/d3d12.dll $(VM_DLLS)/x86_64-windows/d3d12.dll
 	cp $(BUILD)/d3d12core.dll $(VM_DLLS)/x86_64-windows/d3d12core.dll
 	cp $(BUILD)/d3d12core.so $(VM_DLLS)/x86_64-unix/d3d12core.so
 
 clean:
-	rm -rf $(BUILD) $(VM_DLLS)
+	rm -rf $(BUILD)

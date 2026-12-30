@@ -6,8 +6,8 @@ UNIX_CFLAGS = -arch x86_64 -O2 -Wall -Wextra -dynamiclib
 NVGPU_COMPUTE = $(abspath ../../nvgpu-apple-kext/compute)
 UNIX_LDFLAGS = -L$(NVGPU_COMPUTE)/build -lnvgpu_compute -Wl,-rpath,$(NVGPU_COMPUTE)/build -install_name nvcuda.so -lpthread
 
-INSTALL_PE_DIR = ../sikarugir-rtx5070-dlls/x86_64-windows
-INSTALL_UNIX_DIR = ../sikarugir-rtx5070-dlls/x86_64-unix
+INSTALL_PE_DIR = ../d3d12-vm-dlls/x86_64-windows
+INSTALL_UNIX_DIR = ../d3d12-vm-dlls/x86_64-unix
 
 all: nvcuda.dll nvcuda.so
 

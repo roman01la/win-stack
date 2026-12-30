@@ -80,7 +80,10 @@
 #define D3D12_OP_FENCE_GET_VAL        0xD3120034U
 #define D3D12_OP_GET_CUSTOM_HEAP_PROPS 0xD3120035U
 #define D3D12_OP_GET_RES_ALLOC_INFO3  0xD3120036U
-#define D3D12_OP_CREATE_PLACED_RES_ASYNC 0xD3120037U
+#define D3D12_OP_CREATE_PLACED_RES_ASYNC    0xD3120037U
+#define D3D12_OP_CREATE_COMMITTED_RES_ASYNC 0xD3120038U
+#define D3D12_OP_COPY_DESC_BATCH            0xD3120039U
+#define D3D12_OP_CREATE_CBV_BATCH           0xD312003AU
 
 /* Proxy ID encoding for async-created DEFAULT-heap texture resources (bit 63 set) */
 #define D3D12_ASYNC_RES_FLAG          (1ULL << 63)
@@ -230,6 +233,9 @@ struct d3d12_uop_init_args {
    int32_t  status;           /* out: 0 or negative errno */
    int32_t  sync_mode;        /* out: active ring sync mode (0=multi-ring, 2=single-FIFO) */
    uint32_t _pad_init;
+   uint64_t app_exe_ptr;      /* in: optional NUL-terminated PE module path for per-game shader cache */
+   uint32_t app_exe_len;      /* in: byte length excluding NUL */
+   uint32_t _pad_exe;
 };
 
 struct d3d12_uop_rpc_args {
@@ -309,6 +315,7 @@ struct d3d12_uop_metal_present_args {
 
 struct d3d12_uop_get_layer_args {
    uint64_t out_layer;
+   uint64_t out_hwnd;
 };
 
 /* ---- Common fixed wire payloads (exact same layout on x86_64 Windows & ARM64 Linux!) ---- */
@@ -524,7 +531,7 @@ struct d3d12_w_queue_fence_req {
 };
 
 /* Swapchain wire structs */
-#define D3D12_SC_MAX_BUFS 4U
+#define D3D12_SC_MAX_BUFS 16U
 
 struct d3d12_w_sc_create_req {
    uint64_t dev_handle;
@@ -676,6 +683,12 @@ struct d3d12_w_create_committed_ex_req {
    /* Followed by: D3D12_RESOURCE_DESC1, then num_castable_fmts x uint32_t */
 };
 
+struct d3d12_w_create_committed_async_req {
+   uint64_t async_handle;     /* D3D12_ASYNC_RES_FLAG | slot_idx */
+   struct d3d12_w_create_committed_ex_req base;
+   /* Followed by: D3D12_RESOURCE_DESC1, then base.num_castable_fmts x uint32_t */
+};
+
 struct d3d12_w_create_reserved_res_req {
    uint64_t dev_handle;
    uint32_t api_ver;          /* 0=0, 1=1, 2=2 (layout) */
@@ -772,6 +785,37 @@ struct d3d12_w_copy_desc_simple {
    uint64_t src_start;
    uint32_t num_descs;
    uint32_t heap_type;
+};
+
+#define D3D12_DESC_BATCH_MAX 64U
+
+struct d3d12_w_copy_desc_span {
+   uint64_t src_start;
+   uint32_t num_descs;
+   uint32_t _pad;
+};
+
+struct d3d12_w_copy_desc_batch {
+   uint64_t dev_handle;
+   uint64_t dst_start;
+   uint32_t total_descs;
+   uint16_t num_spans;
+   uint16_t heap_type;
+   /* Followed by: num_spans x d3d12_w_copy_desc_span */
+};
+
+struct d3d12_w_create_cbv_item {
+   uint64_t cpu_dest;
+   uint64_t buf_location;
+   uint32_t size_in_bytes;
+   uint32_t has_desc;
+};
+
+struct d3d12_w_create_cbv_batch {
+   uint64_t dev_handle;
+   uint32_t count;
+   uint32_t _pad;
+   /* Followed by: count x d3d12_w_create_cbv_item */
 };
 
 struct d3d12_w_cl_exec_indirect {

@@ -1,8 +1,9 @@
-"""Supervise one Wine session. Only the launcher that booted a broker may stop it."""
+"""Supervise one Wine session over nvidia-linux-d3d12 (nv-vm). Only the launcher that booted nv-vm may stop it."""
 import contextlib
 import fcntl
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import stat
@@ -11,16 +12,20 @@ import subprocess
 import sys
 import time
 
-# NVGPUBrokerHdr and NVGPU_BOP_PING from compute/src/nvgpu_broker_proto.h
-PING = struct.pack("<IIIi", 0x4E56424B, 25, 0, 0)
-# nvk_sd_hdr and NVK_SD_OP_PING from src/nouveau/vulkan/nvk_shader_offload.h
-SHADERD_PING = struct.pack("<IIIi", 0x4E565344, 1, 0, 0)
 # nvk_vkd_hdr and NVK_VKD_OP_PING from vk-arm64-thunk/vk_thunk_proto.h
 VKD_PING = struct.pack("<IIIi", 0x4E565644, 1, 0, 0)
 HALT = b"[gsp] GSP RISC-V halted cleanly (CPUCTL=0x00000410 MAILBOX0=0x80000000)"
-EXIT = b"[broker] Exited cleanly."
 VKD_EXIT = b"[nvk-vkd] Exited cleanly."
 interrupted = 0
+
+HELPER_EXES = {
+    "steam.exe", "steamwebhelper.exe", "steamservice.exe", "steamerrorreporter.exe",
+    "services.exe", "explorer.exe", "plugplay.exe", "svchost.exe", "rpcss.exe",
+    "winedevice.exe", "conhost.exe", "rundll32.exe", "reg.exe", "cmd.exe",
+    "crashreporter.exe", "redengineerrorreporter.exe", "crs-handler.exe",
+    "redprelauncher.exe", "ueprereqsetup_x64.exe", "vc_redist.x64.exe",
+    "wineboot.exe", "winemenubuilder.exe", "start.exe",
+}
 
 
 def cancel(sig, frame):
@@ -28,48 +33,32 @@ def cancel(sig, frame):
     interrupted = sig
 
 
-def ready(path):
+def vkd_ready(path):
     """Only absence or a stale socket permits starting a replacement."""
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(2)
-        try:
-            sock.connect(path)
-        except FileNotFoundError:
-            return False
-        except ConnectionRefusedError:
-            if not stat.S_ISSOCK(os.lstat(path).st_mode):
-                raise RuntimeError(f"{path} is not a broker socket")
-            return False
-        sock.sendall(PING)
-        reply = bytearray()
-        while len(reply) < len(PING):
-            part = sock.recv(len(PING) - len(reply))
-            if not part:
-                break
-            reply.extend(part)
-        if reply != PING:
-            raise RuntimeError(f"invalid broker PING reply on {path}")
-        return True
-
-
-def _ping_daemon(path, ping_pkt, expected_magic, expected_op=1):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(1)
         try:
             sock.connect(path)
-        except (FileNotFoundError, ConnectionRefusedError, OSError):
+        except FileNotFoundError:
+            return False
+        except (ConnectionRefusedError, OSError):
+            try:
+                if not stat.S_ISSOCK(os.lstat(path).st_mode):
+                    raise RuntimeError(f"{path} is not a daemon socket")
+            except FileNotFoundError:
+                pass
             return False
         try:
-            sock.sendall(ping_pkt)
+            sock.sendall(VKD_PING)
             reply = bytearray()
-            while len(reply) < len(ping_pkt):
-                part = sock.recv(len(ping_pkt) - len(reply))
+            while len(reply) < len(VKD_PING):
+                part = sock.recv(len(VKD_PING) - len(reply))
                 if not part:
                     return False
                 reply.extend(part)
             magic, op, plen, status = struct.unpack("<IIIi", reply)
-            if magic != expected_magic or op != expected_op or status != 0:
-                return False
+            if magic != 0x4E565644 or op != 1 or status != 0:
+                raise RuntimeError(f"invalid nv-vm PING reply on {path}")
             rem = plen
             while rem > 0:
                 part = sock.recv(rem)
@@ -81,12 +70,61 @@ def _ping_daemon(path, ping_pkt, expected_magic, expected_op=1):
             return False
 
 
-def shaderd_ready(path):
-    return _ping_daemon(path, SHADERD_PING, 0x4E565344, 1)
+def slugify_cache_name(name):
+    slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+    return slug[:80].rstrip("_")
 
 
-def vkd_ready(path):
-    return _ping_daemon(path, VKD_PING, 0x4E565644, 1)
+def steam_installdir_for_appid(appid, wineprefix):
+    if not wineprefix:
+        return None
+    manifest = Path(wineprefix) / "drive_c/Program Files (x86)/Steam/steamapps" / f"appmanifest_{appid}.acf"
+    try:
+        text = manifest.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    m = re.search(r'"installdir"\s+"([^"]+)"', text)
+    return m.group(1) if m else None
+
+
+def derive_glcache_path(wine_args, env):
+    """Return (cache_path, auto_mode) matching nv_vm_daemon.c slug rules."""
+    cache_dir = Path(env.get("HOME") or "/tmp") / ".cache/nvidia-linux-icd"
+    wineprefix = env.get("WINEPREFIX", "")
+    for i, tok in enumerate(wine_args):
+        if tok == "-applaunch" and i + 1 < len(wine_args):
+            appid = wine_args[i + 1].strip()
+            if appid.isdigit():
+                installdir = steam_installdir_for_appid(appid, wineprefix)
+                name = installdir if installdir else f"appid_{appid}"
+                slug = slugify_cache_name(name)
+                if slug:
+                    return str(cache_dir / f"glcache_{slug}.pack"), False
+    for tok in wine_args:
+        norm = tok.replace("\\", "/")
+        base = norm.rsplit("/", 1)[-1]
+        base_low = base.lower()
+        if not base_low.endswith(".exe"):
+            continue
+        if base_low == "steam.exe":
+            return None, True
+        if base_low in HELPER_EXES:
+            continue
+        norm_low = norm.lower()
+        name_src = None
+        marker = "steamapps/common/"
+        idx = norm_low.find(marker)
+        if idx >= 0:
+            rest = norm[idx + len(marker):]
+            seg = rest.split("/", 1)[0]
+            if seg:
+                name_src = seg
+        if not name_src:
+            name_src = base[:-4]
+        slug = slugify_cache_name(name_src)
+        if slug:
+            return str(cache_dir / f"glcache_{slug}.pack"), False
+    return None, False
 
 
 @contextlib.contextmanager
@@ -154,91 +192,49 @@ def run_wine(argv, wine_env=None):
 def main(argv):
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, cancel)
+    backend = os.environ.get("NVK_BACKEND", "nvidia-linux-d3d12")
+    if backend != "nvidia-linux-d3d12":
+        raise RuntimeError(f"Unsupported NVK_BACKEND='{backend}' (only nvidia-linux-d3d12 is supported)")
     for p in (argv[0], os.environ["WINESERVER_BIN"]):
         if not os.access(p, os.X_OK):
             raise RuntimeError(f"missing Wine executable {p}")
     if not Path(os.environ["VK_DRIVER_FILES"]).is_file():
-        raise RuntimeError("NVK ICD manifest missing, check NVK_ICD")
-    if "NVGPU_NO_BROKER" in os.environ:
-        raise RuntimeError("Wine requires the broker, unset NVGPU_NO_BROKER (use NVGPU_DIRECT=1 with NVK_USE_ARM64_THUNK=1)")
-    direct_gpu = os.environ.get("NVGPU_DIRECT") == "1"
-    nvidia_linux = os.environ.get("NVK_BACKEND") == "nvidia-linux"
-    if nvidia_linux:
-        direct_gpu = True
+        raise RuntimeError("Vulkan thunk ICD manifest missing, check NVK_ICD")
+
     renderer = renderer_overrides(Path(os.environ["DLL_ROOT"]),
                                   os.environ.get("RTX5070_D3D_MODE", "auto"))
     os.environ["WINEDLLOVERRIDES"] += ";" + renderer
     print(f"[RTX5070] Wine renderer overrides: {renderer}", flush=True)
-    path = os.environ["NVGPU_BROKER_SOCK"]
+
+    # Automatic per-game shader cache selection unless NV_GLCACHE_FILE is explicitly overridden.
+    if not os.environ.get("NV_GLCACHE_FILE"):
+        cache_path, auto_mode = derive_glcache_path(argv[1:], os.environ)
+        if cache_path:
+            Path(cache_path).parent.mkdir(parents=True, exist_ok=True)
+            os.environ["NV_GLCACHE_FILE"] = cache_path
+            os.environ.pop("NV_GLCACHE_AUTO", None)
+            print(f"[RTX5070] Shader cache: {cache_path}", flush=True)
+        elif auto_mode:
+            os.environ["NV_GLCACHE_AUTO"] = "1"
+            print("[RTX5070] Shader cache: auto per-game (Steam GUI mode)", flush=True)
+
     os.environ["DYLD_FALLBACK_LIBRARY_PATH"] = os.environ["NVGPU_LIBRARY_PATH"]
     gate = f"/tmp/nvgpu-launch-{os.getuid()}.lock"
     leases = gate + ".clients"
-    proc = None
-    shaderd_proc = None
     vkd_proc = None
     status = 1
-    vkd_bin = os.environ.get("VKD_BIN", "")
     vkd_sock = os.environ.get("NVK_VKD_SOCK", "/tmp/nvk_vkd.sock")
-    vkd_log = os.environ.get("NV_VM_LOG", "/tmp/nvvm_vkd.log") if nvidia_linux else os.environ.get("VKD_LOG", "/tmp/nvk_vkd.log")
-    use_vkd = (
-        nvidia_linux
-        or (
-            os.environ.get("NVK_USE_ARM64_THUNK") == "1"
-            and bool(vkd_bin)
-            and os.access(vkd_bin, os.X_OK)
-        )
-    )
-    if direct_gpu and not use_vkd:
-        raise RuntimeError("NVGPU_DIRECT=1 under Wine requires NVK_USE_ARM64_THUNK=1 (nvk-vkd)")
-    if direct_gpu:
-        # Wine client processes talk to nvk-vkd over NVK_VKD_SOCK; never expose direct mode to Wine.
-        os.environ.pop("NVGPU_DIRECT", None)
-    vkd_mock_lib = Path(vkd_bin).parent / "libvulkan_mock_arm64.dylib" if vkd_bin else Path("/nonexistent")
-    use_vkd_dxil_only = (
-        not use_vkd
-        and bool(vkd_bin)
-        and os.access(vkd_bin, os.X_OK)
-        and (Path(os.environ["DLL_ROOT"]) / "x86_64-unix/vkd3d_arm64_bridge.so").is_file()
-        and vkd_mock_lib.is_file()
-    )
-    shaderd_bin = os.environ.get("SHADERD_BIN", "")
-    shaderd_sock = os.environ.get("NVK_SHADERD_SOCK", "/tmp/nvk_shaderd.sock")
-    shaderd_log = os.environ.get("SHADERD_LOG", "/tmp/nvk_shaderd.log")
-    use_shaderd = (
-        not use_vkd
-        and bool(shaderd_bin)
-        and os.access(shaderd_bin, os.X_OK)
-        and os.environ.get("NVK_NO_SHADER_OFFLOAD") != "1"
-    )
+    vkd_log = os.environ.get("NV_VM_LOG", "/tmp/nvvm_vkd.log")
+
     with contextlib.ExitStack() as session:
         try:
             # Serialize transitions while allowing multiple clients during play.
             with lock(gate, fcntl.LOCK_EX):
                 if interrupted:
                     return 128 + interrupted
-                if direct_gpu:
-                    if ready(path):
-                        raise RuntimeError(f"NVGPU_DIRECT=1 cannot start while broker is running on {path}")
-                elif not ready(path):
+                if not vkd_ready(vkd_sock):
                     with lock(leases, fcntl.LOCK_EX | fcntl.LOCK_NB):
-                        log = os.environ["BROKER_LOG"]
-                        fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-                        with os.fdopen(fd, "wb") as stream:
-                            proc = subprocess.Popen([os.environ["BROKER_BIN"]], stdout=stream,
-                                                    stderr=subprocess.STDOUT, start_new_session=True)
-                        deadline = time.monotonic() + 40
-                        while not ready(path):
-                            if interrupted:
-                                return 128 + interrupted
-                            if proc.poll() is not None or time.monotonic() >= deadline:
-                                raise RuntimeError(f"broker startup failed, see {log}")
-                            time.sleep(.1)
-                        if proc.poll() is not None:
-                            raise RuntimeError(f"broker exited during startup, see {log}")
-                if (use_vkd or use_vkd_dxil_only) and not vkd_ready(vkd_sock):
-                    vfd = os.open(vkd_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-                    vkd_env = dict(os.environ)
-                    if nvidia_linux:
+                        vfd = os.open(vkd_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
                         vkd_cmd = [
                             os.environ["NV_VM_BIN"],
                             os.environ["NV_VM_KERNEL"],
@@ -247,106 +243,45 @@ def main(argv):
                             "--daemon",
                             vkd_sock,
                         ]
-                    else:
-                        vkd_cmd = [vkd_bin, vkd_sock]
-                        if use_vkd_dxil_only:
-                            vkd_env["NVK_VKD_BACKEND_LIB"] = str(vkd_mock_lib)
-                            vkd_env.pop("NVGPU_DIRECT", None)
-                            vkd_env.pop("NVGPU_NO_BROKER", None)
-                        else:
-                            real_icd = os.environ.get("NVK_REAL_ICD", "")
-                            if real_icd:
-                                vkd_env["VK_DRIVER_FILES"] = real_icd
-                                vkd_env["VK_ICD_FILENAMES"] = real_icd
-                                vkd_env["NVK_REAL_ICD"] = real_icd
-                            if direct_gpu:
-                                vkd_env["NVGPU_DIRECT"] = "1"
-                                vkd_env["NVGPU_NO_BROKER"] = "1"
-                        vkd_env["NVK_NO_SHADER_OFFLOAD"] = "1"
-                    with os.fdopen(vfd, "wb") as stream:
-                        vkd_proc = subprocess.Popen(
-                            vkd_cmd,
-                            env=vkd_env,
-                            stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
-                        )
-                    vdeadline = time.monotonic() + (60 if direct_gpu else 5)
-                    while not vkd_ready(vkd_sock):
-                        if interrupted:
-                            return 128 + interrupted
-                        if vkd_proc.poll() is not None or time.monotonic() >= vdeadline:
-                            raise RuntimeError(f"nvk-vkd startup failed, see {vkd_log}")
-                        time.sleep(.05)
-                    mode_tag = " (NVIDIA 620.85.02 Linux VM)" if nvidia_linux else (" (direct GPU mode)" if direct_gpu else (" (dxil-only)" if use_vkd_dxil_only else ""))
-                    print(f"[RTX5070] Started {'nv-vm' if nvidia_linux else 'nvk-vkd'} on {vkd_sock}{mode_tag}", flush=True)
-                if use_shaderd and not shaderd_ready(shaderd_sock):
-                    sfd = os.open(shaderd_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-                    with os.fdopen(sfd, "wb") as stream:
-                        shaderd_proc = subprocess.Popen(
-                            [shaderd_bin, shaderd_sock],
-                            stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
-                        )
-                    sdeadline = time.monotonic() + 5
-                    while not shaderd_ready(shaderd_sock):
-                        if shaderd_proc.poll() is not None or time.monotonic() >= sdeadline:
-                            print(f"[RTX5070] shaderd startup failed, falling back to Rosetta compile (see {shaderd_log})", flush=True)
-                            shaderd_proc = None
-                            break
-                        time.sleep(.05)
-                    if shaderd_proc is not None:
-                        print(f"[RTX5070] Started shaderd on {shaderd_sock}", flush=True)
+                        with os.fdopen(vfd, "wb") as stream:
+                            vkd_proc = subprocess.Popen(
+                                vkd_cmd,
+                                env=dict(os.environ),
+                                stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
+                            )
+                        vdeadline = time.monotonic() + 60
+                        while not vkd_ready(vkd_sock):
+                            if interrupted:
+                                return 128 + interrupted
+                            if vkd_proc.poll() is not None or time.monotonic() >= vdeadline:
+                                raise RuntimeError(f"nv-vm startup failed, see {vkd_log}")
+                            time.sleep(.05)
+                        print(f"[RTX5070] Started nv-vm on {vkd_sock} (NVIDIA 620.85.02 Linux VM)", flush=True)
                 session.enter_context(lock(leases, fcntl.LOCK_SH))
-            if direct_gpu:
-                print(f"[RTX5070] {'Started' if vkd_proc else 'Reusing'} nvk-vkd (direct GPU) on {vkd_sock}", flush=True)
-            else:
-                print(f"[RTX5070] {'Started' if proc else 'Reusing'} broker on {path}", flush=True)
+            print(f"[RTX5070] {'Started' if vkd_proc else 'Reusing'} nv-vm on {vkd_sock}", flush=True)
             if not interrupted:
                 wine_env = None
                 hags_flag = os.environ.get("RTX5070_HAGS_SHIM")
-                want_hags = (hags_flag == "1") or (nvidia_linux and hags_flag != "0")
                 hags_lib = Path(__file__).resolve().parent / "hags-shim/build/libwine_hags_shim.dylib"
-                if want_hags and hags_lib.is_file():
+                if hags_flag != "0" and hags_lib.is_file():
                     wine_env = dict(os.environ)
                     prev = wine_env.get("DYLD_INSERT_LIBRARIES", "")
                     wine_env["DYLD_INSERT_LIBRARIES"] = f"{hags_lib}:{prev}" if prev else str(hags_lib)
                 status = run_wine(argv, wine_env=wine_env)
         finally:
             session.close()
-            if proc is not None or shaderd_proc is not None or vkd_proc is not None:
+            if vkd_proc is not None:
                 # Block fresh joins while waiting for any other launchers to drain.
                 with lock(gate, fcntl.LOCK_EX), lock(leases, fcntl.LOCK_EX):
-                    if vkd_proc is not None:
-                        if vkd_proc.poll() is None:
-                            vkd_proc.terminate()
-                        try:
-                            vrc = vkd_proc.wait(timeout=40 if direct_gpu else 10)
-                        except subprocess.TimeoutExpired:
-                            if not direct_gpu and proc is not None and proc.poll() is None:
-                                # Terminate broker first so client socket SHUT_RDWR unblocks any remote wait in nvk-vkd.
-                                proc.terminate()
-                                vrc = vkd_proc.wait(timeout=10)
-                            else:
-                                raise
-                        if direct_gpu:
-                            with open(vkd_log, "rb") as stream:
-                                stream.seek(max(0, os.fstat(stream.fileno()).st_size - 65536))
-                                vtail = stream.read()
-                            if vrc or HALT not in vtail or VKD_EXIT not in vtail.split(HALT)[-1]:
-                                raise RuntimeError(f"nvk-vkd direct shutdown unconfirmed (exit {vrc}), see {vkd_log}")
-                            print("[RTX5070] GSP halt and nvk-vkd direct exit confirmed", flush=True)
-                    if shaderd_proc is not None:
-                        if shaderd_proc.poll() is None:
-                            shaderd_proc.terminate()
-                        shaderd_proc.wait(timeout=5)
-                    if proc is not None:
-                        if proc.poll() is None:
-                            proc.terminate()
-                        rc = proc.wait()
-                        with open(log, "rb") as stream:
-                            stream.seek(max(0, os.fstat(stream.fileno()).st_size - 65536))
-                            tail = stream.read()
-                        if rc or HALT not in tail or EXIT not in tail.split(HALT)[-1]:
-                            raise RuntimeError(f"broker shutdown unconfirmed (exit {rc}), see {log}")
-                        print("[RTX5070] GSP halt and broker exit confirmed", flush=True)
+                    if vkd_proc.poll() is None:
+                        vkd_proc.terminate()
+                    vrc = vkd_proc.wait(timeout=40)
+                    with open(vkd_log, "rb") as stream:
+                        stream.seek(max(0, os.fstat(stream.fileno()).st_size - 65536))
+                        vtail = stream.read()
+                    if vrc or HALT not in vtail or VKD_EXIT not in vtail.split(HALT)[-1]:
+                        raise RuntimeError(f"nv-vm shutdown unconfirmed (exit {vrc}), see {vkd_log}")
+                    print("[RTX5070] GSP halt and nv-vm exit confirmed", flush=True)
     return 128 + interrupted if interrupted else status
 
 

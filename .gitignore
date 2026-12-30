@@ -11,7 +11,7 @@
 /vkd3d-proton-3.2/
 /dxvk-nvapi/
 /vkquake-win64/
-/sikarugir-rtx5070-dlls/
+/sikarugir-rtx5070-dlls
 /d3d12-vm-dlls/
 *.tar.gz
 *.tar.xz

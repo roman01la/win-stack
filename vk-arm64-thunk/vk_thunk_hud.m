@@ -24,12 +24,15 @@
 
 #include <ctype.h>
 #include <dlfcn.h>
+#include <libproc.h>
 #include <mach/mach.h>
 #include <math.h>
+#include <os/lock.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/proc_info.h>
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
@@ -128,7 +131,8 @@ struct nvk_thunk_hud {
    bool                       gpu_shm_ref_taken;
    char                       api_name[24];
 
-   /* Lock-free per-frame timing ring buffer (written only by present thread) */
+   /* Per-frame timing ring buffer (guarded by ft_lock so both cb0 and Mac-FG cb1 record safely) */
+   os_unfair_lock             ft_lock;
    uint64_t                   last_frame_ns;
    uint32_t                   ft_ring_us[HUD_FT_RING_N];
    volatile uint32_t          ft_head;
@@ -460,16 +464,29 @@ static void hud_sample_host_sensors(struct nvk_thunk_hud *hud) {
          hud->have_prev_cpu = true;
       }
 
-      /* 2. RAM used (MiB, matching Activity Monitor Memory Used) */
-      vm_statistics64_data_t vms;
-      mach_msg_type_number_t vcnt = HOST_VM_INFO64_COUNT;
-      if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vms, &vcnt) == KERN_SUCCESS) {
-         vm_size_t ps = 0;
-         host_page_size(mach_host_self(), &ps);
-         uint64_t pages = (vms.internal_page_count > vms.purgeable_count ? vms.internal_page_count - vms.purgeable_count : 0)
-                        + vms.wire_count + vms.compressor_page_count;
-         hud->ram_used_mb = (uint32_t)((pages * (uint64_t)ps) >> 20);
+      /* 2. Game process + wineserver RAM (phys_footprint in MiB) */
+      uint64_t game_bytes = 0;
+      task_vm_info_data_t tvmi;
+      mach_msg_type_number_t tcnt = TASK_VM_INFO_COUNT;
+      if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&tvmi, &tcnt) == KERN_SUCCESS)
+         game_bytes += tvmi.phys_footprint;
+      pid_t my_pid = getpid();
+      int pids[1024];
+      int nbytes = proc_listpids(PROC_UID_ONLY, getuid(), pids, sizeof(pids));
+      if (nbytes > 0) {
+         int npids = nbytes / (int)sizeof(int);
+         for (int i = 0; i < npids; i++) {
+            pid_t p = pids[i];
+            if (p <= 0 || p == my_pid) continue;
+            char pname[64];
+            if (proc_name(p, pname, sizeof(pname)) > 0 && strcmp(pname, "wineserver") == 0) {
+               struct rusage_info_v4 ri;
+               if (proc_pid_rusage(p, RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0)
+                  game_bytes += ri.ri_phys_footprint;
+            }
+         }
       }
+      hud->ram_used_mb = (uint32_t)(game_bytes >> 20);
 
       /* 3. CPU die temp via unprivileged IOHID */
       if (hud->hid_client) {
@@ -1002,6 +1019,7 @@ struct nvk_thunk_hud *nvk_thunk_hud_create(void *mtl_device) {
 
       pthread_mutex_init(&hud->mtx, NULL);
       pthread_cond_init(&hud->cv, NULL);
+      hud->ft_lock = OS_UNFAIR_LOCK_INIT;
       if (pthread_create(&hud->worker, NULL, hud_worker_main, hud) == 0) {
          hud->worker_started = true;
       }
@@ -1064,7 +1082,8 @@ void nvk_thunk_hud_destroy(struct nvk_thunk_hud *hud) {
 void nvk_thunk_hud_record_frame(struct nvk_thunk_hud *hud) {
    if (__builtin_expect(!hud, 1)) return;
    uint64_t now = hud_now_ns();
-   if (hud->last_frame_ns != 0) {
+   os_unfair_lock_lock(&hud->ft_lock);
+   if (hud->last_frame_ns != 0 && now > hud->last_frame_ns) {
       uint64_t dt_us = (now - hud->last_frame_ns) / 1000ULL;
       if (dt_us > 0 && dt_us < 2000000ULL) {
          uint32_t h = __atomic_load_n(&hud->ft_head, __ATOMIC_RELAXED);
@@ -1072,7 +1091,9 @@ void nvk_thunk_hud_record_frame(struct nvk_thunk_hud *hud) {
          __atomic_store_n(&hud->ft_head, h + 1U, __ATOMIC_RELEASE);
       }
    }
-   hud->last_frame_ns = now;
+   if (now > hud->last_frame_ns)
+      hud->last_frame_ns = now;
+   os_unfair_lock_unlock(&hud->ft_lock);
 }
 
 static bool hud_compute_rect(struct nvk_thunk_hud *hud, uint32_t dst_w, uint32_t dst_h,

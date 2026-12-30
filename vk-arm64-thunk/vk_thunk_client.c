@@ -868,6 +868,41 @@ static struct thunk_conn *thunk_connect(void) {
    c->wake_sock = -1;
    c->wake_lock = OS_UNFAIR_LOCK_INIT;
 
+   /* Notify daemon of game executable for automatic per-game shader cache selection */
+   {
+      int mib[3] = { CTL_KERN, KERN_PROCARGS2, getpid() };
+      size_t sz = 0;
+      if (sysctl(mib, 3, NULL, &sz, NULL, 0) == 0 && sz > 4 && sz <= 65536) {
+         char *pbuf = malloc(sz);
+         if (pbuf && sysctl(mib, 3, pbuf, &sz, NULL, 0) == 0) {
+            int argc = 0;
+            memcpy(&argc, pbuf, sizeof(argc));
+            char *p = pbuf + sizeof(argc);
+            char *end = pbuf + sz;
+            while (p < end && *p) p++; /* skip exec_path */
+            while (p < end && !*p) p++;
+            for (int ai = 0; ai < argc && p < end; ai++) {
+               size_t al = strnlen(p, (size_t)(end - p));
+               if (al > 4 && strcasecmp(p + al - 4, ".exe") == 0 && al < 1024) {
+                  struct nvk_vkd_hdr ash = { NVK_VKD_MAGIC, NVK_VKD_OP_SET_APP_CACHE, (uint32_t)(al + 1), 0 };
+                  struct nvk_vkd_hdr arh;
+                  pthread_mutex_lock(&c->rpc_lock);
+                  if (nvk_vkd_send_msg(c->sock, &ash, p, -1) == 0 &&
+                      nvk_vkd_recv_hdr(c->sock, &arh, NULL) == 0 &&
+                      arh.payload_len > 0) {
+                     uint8_t *skip = malloc(arh.payload_len);
+                     if (skip) { nvk_vkd_recv_exact(c->sock, skip, arh.payload_len, NULL); free(skip); }
+                  }
+                  pthread_mutex_unlock(&c->rpc_lock);
+                  break;
+               }
+               p += al + 1;
+            }
+         }
+         free(pbuf);
+      }
+   }
+
    /* Probe optional direct shared-memory VM RPC bridge (nvidia-linux backend) */
    {
       struct nvk_vkd_hdr dsh = { NVK_VKD_MAGIC, NVK_VKD_OP_SETUP_DIRECT_BRIDGE, 0, 0 };

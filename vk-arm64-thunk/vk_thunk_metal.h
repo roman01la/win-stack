@@ -12,6 +12,7 @@ extern "C" {
 struct nvk_thunk_metal_ctx;
 
 void nvk_thunk_metal_layer_size(const void *ca_metal_layer, uint32_t *w, uint32_t *h);
+uint64_t nvk_thunk_metal_get_hwnd(const void *ca_metal_layer);
 VkResult nvk_thunk_metal_layer_configure(const void *ca_metal_layer,
                                          uint32_t width, uint32_t height,
                                          uint32_t image_count,
@@ -38,6 +39,12 @@ void nvk_thunk_metal_blit_and_present_ex(struct nvk_thunk_metal_ctx *ctx,
                                          uint32_t width, uint32_t height,
                                          uint32_t row_pitch,
                                          bool packed_422, bool is_srgb);
+void nvk_thunk_metal_blit_and_present_mode(struct nvk_thunk_metal_ctx *ctx,
+                                           void *cpu_ptr, void *cached_mtl_buf,
+                                           uint32_t width, uint32_t height,
+                                           uint32_t row_pitch,
+                                           uint32_t packed_mode, bool is_srgb,
+                                           bool guest_fg_active);
 
 #ifdef __cplusplus
 }

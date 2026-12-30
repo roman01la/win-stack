@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Safe installer for staged nvngx.dll / _nvngx.dll.
-# Refuses to overwrite live DLLs while Wine, Steam, or nvgpu-brokerd is active.
+# Refuses to overwrite live DLLs while Wine, Steam, or nv-vm is active.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DLL_DEST="${DLL_ROOT:-$HERE/../sikarugir-rtx5070-dlls}/x86_64-windows"
+DLL_DEST="${DLL_ROOT:-$HERE/../d3d12-vm-dlls}/x86_64-windows"
 
-if pgrep -x nvgpu-brokerd >/dev/null 2>&1 || pgrep -f 'wineserver|Stalker2|MetroExodus' >/dev/null 2>&1; then
-    echo "ERROR: Refusing to install while nvgpu-brokerd or Wine/game process is running." >&2
+if pgrep -x nv-vm >/dev/null 2>&1 || pgrep -f 'wineserver|Stalker2|MetroExodus|Cyberpunk2077' >/dev/null 2>&1; then
+    echo "ERROR: Refusing to install while nv-vm or Wine/game process is running." >&2
     exit 1
 fi
 

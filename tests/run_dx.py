@@ -20,16 +20,12 @@ def main():
     nvdir = ROOT / "dxvk-nvapi/x64"
     if args.api in ("nvapi", "nvofapi"):
         app = nvdir / (args.api + "64-tests.exe")
-    # WINEDLLPATH is for Wine builtins. A fresh prefix may still resolve its
-    # system32 stubs before searching WINEPATH for native DXVK libraries.
-    dllroot = Path(os.environ.get("DLL_ROOT", ROOT / "sikarugir-rtx5070-dlls")) / "x86_64-windows"
+    dllroot = Path(os.environ.get("DLL_ROOT", ROOT / "d3d12-vm-dlls")) / "x86_64-windows"
     dxvk = Path(os.environ.get("DXVK_X64", ROOT / "dxvk-3.2.1/x64"))
-    vkd3d = Path(os.environ.get("VKD3D_X64", ROOT / "vkd3d-proton-3.2/x64"))
     sources = {"dxgi.dll": dxvk, "d3d11.dll": dxvk}
-    if args.api != "dx11":
-        sources.update({"d3d12.dll": vkd3d, "d3d12core.dll": vkd3d})
     if args.api in ("nvapi", "nvofapi"):
         sources.update({"nvapi64.dll": nvdir, "nvofapi64.dll": nvdir})
+    d3d_mode = "auto" if args.api == "dx12" else "native"
     with tempfile.TemporaryDirectory(prefix="rtx-dx-") as tmp:
         target = Path(tmp)
         shutil.copy2(app, target / app.name)
@@ -41,8 +37,7 @@ def main():
         cmd = [ROOT / args.launcher, target / app.name]
         if args.api == "nvofapi":
             cmd.append("[.]")  # Catch2 marks the interface-specific tests hidden.
-        # These fixtures explicitly stage unmarked native DLLs next to the EXE.
-        return subprocess.call(cmd, env={**os.environ, "RTX5070_D3D_MODE": "native"})
+        return subprocess.call(cmd, env={**os.environ, "RTX5070_D3D_MODE": d3d_mode})
 
 
 if __name__ == "__main__":

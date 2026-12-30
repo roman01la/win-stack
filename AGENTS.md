@@ -1,66 +1,39 @@
 # AGENTS.md — win-stack
 
-Windows gaming launchers (Wine / Sikarugir), a Wine 11 builtin `nvcuda.dll` + macOS `x86_64` Unix-callout `nvcuda.so` backend, and DX11/DX12/CUDA verification tests for running Windows titles on an external **NVIDIA GeForce RTX 5070 (GB205)** eGPU via `../nvgpu-apple-kext` and `../mesa-nvk-macos`.
+Windows gaming launchers (Wine / Sikarugir), `d3d12-vm-proxy`, `vk-arm64-thunk`, `hags-shim`, `nvngx`, Wine 11 builtin `nvcuda.dll` + `nvcuda.so`, and DX11/DX12/CUDA verification tests targeting an external **NVIDIA GeForce RTX 5070 (GB205)** eGPU over USB4/Thunderbolt via `../nvidia-linux-icd` (`nvidia-linux-d3d12`, the sole graphics backend).
 
 ## Repository Layout
 
 | Path | Description |
 | --- | --- |
-| `sikarugir-rtx5070` | Non-destructive launcher targeting an existing Sikarugir `Steam.app` prefix via env vars (auto-starts/reuses `nvgpu-brokerd` and halts it with `SIGTERM`). |
+| `sikarugir-rtx5070` | Non-destructive launcher targeting an existing Sikarugir `Steam.app` prefix via env vars (auto-starts/reuses `nv-vm` and halts it cleanly with `SIGTERM`). |
 | `wine-rtx5070` | Minimal launcher for standalone Wine Staging (`prefix-rtx5070`). |
-| `nvcuda-shim/` | Wine 11 builtin PE `nvcuda.dll` + macOS `x86_64` Unix-callout `nvcuda.so` (`nvcuda_unix.{h,c}`) calling `libnvgpu_compute.dylib` directly over zero-copy `shm` + `/tmp/nvgpu_rtx5070.sock` (no TCP/Winsock). |
-| `tests/` | Windows `x64` tests: `dx11_rtx5070_test.c`, `dx12_rtx5070_test.c`, `cuda_rtx5070_test.c`, and `Makefile`. |
-| `vk_x64_probe.c` | Minimal Rosetta 2 `x86_64` Vulkan physical device probe. |
-| `Makefile` | Top-level build delegating to `nvcuda-shim`, `tests`, and `vk_x64_probe`. |
+| `rtx5070-env.sh`, `rtx5070_session.py` | `nvidia-linux-d3d12` environment setup, automatic per-game shader cache derivation (`glcache_<slug>.pack`), Wine overrides, and GSP-halt supervision. |
+| `d3d12-vm-proxy/` | Wine 11 builtin PE `d3d12.dll` / `d3d12core.dll` + macOS `x86_64` `d3d12core.so` proxy forwarding D3D12 over shared-memory rings and `sem_pool` to `nvidia-linux-icd`. |
+| `vk-arm64-thunk/` | Thin `x86_64` Vulkan ICD shim (`libvulkan_nouveau_thunk.dylib`) talking to `nv-vm`, plus `vk_thunk_metal.m`, `vk_thunk_hud.m`, and `vk_thunk_mac_fg.m`. |
+| `vkd3d-arm64-offload/` | Native `arm64` `libvkd3d_shader_arm64.dylib` compiler loaded by `nv-vm`, plus `build/vkd3d-proton-src` and `build/tools/widl` required by `nvidia-linux-icd`. |
+| `hags-shim/` | Wine `D3DKMTQueryAdapterInfo` HAGS shim (enabled by default). |
+| `nvngx/` | Open-source NGX core loader (`nvngx.dll` / `_nvngx.dll`). |
+| `nvcuda-shim/` | Wine 11 builtin PE `nvcuda.dll` + macOS `x86_64` `nvcuda.so` targeting `nvgpu-brokerd` / `libnvgpu_compute.dylib`. |
+| `tests/` | Windows x64 tests (`dx11_rtx5070_test.c`, `dx12_rtx5070_test.c`, `cuda_rtx5070_test.c`), `run_dx.py`, and offline `test_launchers.py`. |
 
-Local third-party/runtime directories (`.gitignore`d — never commit): `sikarugir-rtx5070-dlls/`, `Wine Staging.app/`, `prefix-rtx5070/`, `dxvk-3.2.1/`, `vkd3d-proton-3.2/`, `dxvk-nvapi/`, `Vulkan-Loader/`, `vkquake-win64/`, `dxvk-cache/`, `vkd3d-cache/`, tarballs, `.dll`/`.exe`/`.bmp` outputs.
+Local third-party/runtime directories (`.gitignore`d — never commit): `d3d12-vm-dlls/`, `Wine Staging.app/`, `prefix-rtx5070/`, `dxvk-3.2.1/`, `vkd3d-proton-3.2/`, `dxvk-nvapi/`, `Vulkan-Loader/`, `vkquake-win64/`, `dxvk-cache-nvidia/`, tarballs, `.dll`/`.exe`/`.bmp` outputs.
 
 ## Developing & Safety Rules
 
 - **Never modify `$HOME/Applications/Sikarugir/Steam.app`.** `sikarugir-rtx5070` must stay strictly non-destructive via environment overrides.
-- **Wine DLL search gotcha:** `WINEDLLPATH` is searched for Wine builtin (`b`) DLLs and paired `x86_64-unix/*.so` Unix libraries (used by `nvcuda=b`). Native (`n`) DLL overrides require `WINEPATH` containing `Z:\...\sikarugir-rtx5070-dlls\x86_64-windows` (already configured in `sikarugir-rtx5070`).
-- **Keep `nvcuda-shim/nvcuda.c` and `nvcuda-shim/nvcuda_unix.c` in lockstep** with `nvcuda_unix.h`, the 96-byte `RawSassHdr` layout (`code_size` at offset `28`, `name[64]` at offset `32`), and `pb_hdr_incr()` INCR opcode `(1U << 29)`. Never call `nvgpu_vk_vram_write_pramin()` from `nvcuda.so` (upload code via GART staging + `0xCAB5` CE DMA).
-- **DART safety:** Stop Wine cleanly (`wineserver -k && wineserver -w`) before sending `SIGTERM` to `nvgpu-brokerd`; never `kill -9` the broker.
-- **Repo hygiene:** Never commit binaries (`.dll`, `.exe`, `.bmp`), archives, caches, Wine prefixes, personal paths, game-specific paths, or proprietary NVIDIA DLLs (`nvngx*.dll`). Keep launcher paths script-relative or env-overridable.
+- **Keep `d3d12-vm-dlls/` safe:** `d3d12-vm-proxy/Makefile` `clean` must never delete `d3d12-vm-dlls/`.
+- **Preserve `vkd3d-arm64-offload/build/{vkd3d-proton-src,wine-widl-src,tools/widl}`:** `nvidia-linux-icd` depends on them.
+- **Keep `nvcuda-shim/nvcuda.c` and `nvcuda-shim/nvcuda_unix.c` in lockstep** with `nvcuda_unix.h`.
+- **DART safety:** Stop Wine cleanly (`wineserver -k && wineserver -w`) before sending `SIGTERM` to `nv-vm`; never `kill -9` `nv-vm`.
+- **Repo hygiene:** Never commit binaries, archives, caches, Wine prefixes, personal paths, or proprietary NVIDIA DLLs.
 
-## Building
+## Building & Testing
 
-Requires `mingw-w64` (`x86_64-w64-mingw32-gcc`) and macOS `clang`:
 ```bash
-# Build and install Wine builtin nvcuda.dll + x86_64-unix/nvcuda.so
+make thunk && make install-d3d12-proxy
 make shim && make install-shim
-
-# Build Windows DX11, DX12, and CUDA tests
-make tests
-
-# Optional: build Rosetta 2 x86_64 Vulkan probe
-make probe
-# (Override VULKAN_INC / VULKAN_LIB if needed.)
-
-# Syntax-check launcher scripts
-bash -n sikarugir-rtx5070 && bash -n wine-rtx5070
+make hags ngx tests
+make check-offline
+bash -n sikarugir-rtx5070 && bash -n wine-rtx5070 && bash -n rtx5070-env.sh
 ```
-
-## Running & Testing
-
-`sikarugir-rtx5070` auto-starts `nvgpu-brokerd` (if not already running) and sends `SIGTERM` on exit after `wineserver -w`. When running multiple tests back-to-back, wrap them in a single self-cleaning script with a `trap` running `wineserver -k`, `wineserver -w`, and `kill -TERM $BROKER_PID` (verify `CPUCTL=0x000002a0`).
-
-```bash
-# DX11 (DXVK 3.2.1)
-./sikarugir-rtx5070 tests/dx11_rtx5070_test.exe
-
-# DX12 (VKD3D-Proton 3.2) — expect DX12_VKD3D_PASS=YES
-./sikarugir-rtx5070 tests/dx12_rtx5070_test.exe
-
-# CUDA Driver API (builtin nvcuda.dll -> nvcuda.so -> nvgpu-brokerd, zero TCP) — expect CUDA_RTX5070_PASS=YES
-./sikarugir-rtx5070 tests/cuda_rtx5070_test.exe
-
-# DXVK-NVAPI (v0.9.3) — expect 92 assertions passed, Blackwell 0x000001b0
-./sikarugir-rtx5070 dxvk-nvapi/x64/nvapi64-tests.exe
-
-# Launch Steam or a specific Steam appid
-./sikarugir-rtx5070 --steam
-./sikarugir-rtx5070 --steam-app <appid>
-```
-
-Useful env overrides: `SIKARUGIR_APP`, `WINEPREFIX`, `NVGPU_ROOT`, `MESA_ROOT`, `BROKER_BIN`, `NVK_ICD`, `DLL_ROOT`, `DXVK_NVAPI_ALLOW_OTHER_DRIVERS`, `DXVK_NVAPI_GPU_ARCH`, `DXVK_NVAPI_DRIVER_VERSION`, `NVK_EXPERIMENTAL`, `NVGPU_NO_BAR1`.

@@ -394,7 +394,7 @@ static int ensure_connected(void) {
    }
 
    const char *sa = getenv("NV_D3D12_SYNC_ALL");
-   g_st.sync_mode = sa ? atoi(sa) : 2;
+   g_st.sync_mode = sa ? atoi(sa) : 2; /* 2=batched single-FIFO + WS1B/WS1C (default), 3=hybrid multi-ring opt-in */
    fprintf(stderr, "[d3d12-vm-unix] Connected to nv-vm: direct=%s g_ram=%llu MiB ring=%s sem_pool=%s sync_mode=%d\n",
            g_st.direct_ctrl ? "YES" : "NO",
            (unsigned long long)(g_st.g_ram_size >> 20),
@@ -543,6 +543,12 @@ static bool d3d12_ring_wait_pos(struct nvk_vkd_ring_view v, uint32_t target_wp, 
 static NTSTATUS uop_init(void *raw) {
    struct d3d12_uop_init_args *a = (struct d3d12_uop_init_args *)raw;
    int rc = ensure_connected();
+   if (rc == 0 && a->app_exe_ptr && a->app_exe_len > 0 && a->app_exe_len < 1024U) {
+      const char *exe = (const char *)(uintptr_t)a->app_exe_ptr;
+      void *resp = NULL; uint32_t rlen = 0;
+      (void)sock_rpc_raw(NVK_VKD_OP_SET_APP_CACHE, exe, a->app_exe_len + 1U, &resp, &rlen, NULL);
+      free(resp);
+   }
    a->status = rc;
    a->g_ram_base = (uint64_t)(uintptr_t)g_st.g_ram_cpu;
    a->g_ram_size = g_st.g_ram_size;
@@ -588,7 +594,7 @@ static NTSTATUS uop_rpc(void *raw) {
 }
 
 static inline void emit_ring_barrier_locked(uint32_t dst_slot, uint32_t wait_mask) {
-   if (g_st.sync_mode != 0 || !wait_mask || !g_st.ring_slab) return;
+   if ((g_st.sync_mode != 0 && g_st.sync_mode != 3) || !wait_mask || !g_st.ring_slab) return;
    wait_mask &= ((1U << NVK_VKD_TOTAL_RING_SLOTS) - 1U) & ~(1U << dst_slot);
    if (!wait_mask) return;
    struct d3d12_w_ring_barrier bar;
@@ -713,7 +719,9 @@ static NTSTATUS uop_ring_drain(void *raw) {
     * resource creations and descriptor writes on slot 15 have completed! */
    uint32_t mask = (g_st.sync_mode == 2)
       ? (1U << (NVK_VKD_TOTAL_RING_SLOTS - 1U))
-      : (a->slot_mask & ((1U << NVK_VKD_TOTAL_RING_SLOTS) - 1U));
+      : (g_st.sync_mode == 3)
+         ? ((a->slot_mask | (1U << (NVK_VKD_TOTAL_RING_SLOTS - 1U))) & ((1U << NVK_VKD_TOTAL_RING_SLOTS) - 1U))
+         : (a->slot_mask & ((1U << NVK_VKD_TOTAL_RING_SLOTS) - 1U));
    uint32_t wps[NVK_VKD_TOTAL_RING_SLOTS];
    uint32_t dirty = 0;
    while (mask) {
@@ -855,9 +863,18 @@ static NTSTATUS uop_metal_resize(void *raw) {
 }
 
 static NTSTATUS uop_metal_present(void *raw) {
+   static uint64_t s_prev_oob = 0;
+   static uint32_t s_oob_hold = 0;
    struct d3d12_uop_metal_present_args *a = (struct d3d12_uop_metal_present_args *)raw;
    struct nvk_thunk_metal_ctx *ctx = (struct nvk_thunk_metal_ctx *)(uintptr_t)a->mtl_ctx;
    void *cpu = (void *)(uintptr_t)a->staging_cpu_ptr;
+   if (a->fg_oob_pres != s_prev_oob) {
+      s_prev_oob = a->fg_oob_pres;
+      s_oob_hold = 30U;
+   } else if (s_oob_hold > 0) {
+      s_oob_hold--;
+   }
+   bool guest_fg_active = (s_oob_hold > 0);
    __atomic_fetch_add(&g_prof_pres_calls, 1, __ATOMIC_RELAXED);
    __atomic_store_n(&g_prof_fg_sim, a->fg_sim_starts, __ATOMIC_RELAXED);
    __atomic_store_n(&g_prof_fg_ps, a->fg_pres_starts, __ATOMIC_RELAXED);
@@ -866,8 +883,8 @@ static NTSTATUS uop_metal_present(void *raw) {
    __atomic_store_n(&g_prof_fg_min_us, a->fg_min_us, __ATOMIC_RELAXED);
    __atomic_store_n(&g_prof_fg_mode, a->fg_ll_mode, __ATOMIC_RELAXED);
    if (!ctx || !cpu) { a->status = 0; return STATUS_SUCCESS; }
-   nvk_thunk_metal_blit_and_present_ex(ctx, cpu, NULL, a->width, a->height, a->row_pitch,
-                                       a->packed_422 != 0, a->is_srgb != 0);
+   nvk_thunk_metal_blit_and_present_mode(ctx, cpu, NULL, a->width, a->height, a->row_pitch,
+                                         a->packed_422, a->is_srgb != 0, guest_fg_active);
    maybe_log_host_prof(now_ns());
    a->status = 0;
    return STATUS_SUCCESS;
@@ -906,8 +923,9 @@ static NTSTATUS uop_get_last_layer(void *raw) {
       }
    }
    a->out_layer = fn ? (uint64_t)(uintptr_t)fn() : 0ULL;
-   fprintf(stderr, "[d3d12-vm-unix] get_last_layer fn=%p -> layer=%p\n",
-           (void *)fn, (void *)(uintptr_t)a->out_layer);
+   a->out_hwnd = a->out_layer ? nvk_thunk_metal_get_hwnd((const void *)(uintptr_t)a->out_layer) : 0ULL;
+   fprintf(stderr, "[d3d12-vm-unix] get_last_layer fn=%p -> layer=%p hwnd=0x%llx\n",
+           (void *)fn, (void *)(uintptr_t)a->out_layer, (unsigned long long)a->out_hwnd);
    fflush(stderr);
    return STATUS_SUCCESS;
 }
