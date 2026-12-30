@@ -1,0 +1,30 @@
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 53da50d..3ae3833 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -9312,9 +9312,11 @@ uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device,
+     switch (heap_type)
+     {
+         case D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV:
+-            /* Only expose very large descriptor heaps if we have ReBAR available.
+-             * Otherwise we risk spilling to sysmem. */
+-            if (d3d12_device_use_descriptor_heap(device) && device->memory_info.has_gpu_upload_heap)
++            /* Expose large Tier 3 view descriptor heaps when VK_EXT_descriptor_heap is active
++             * and either ReBAR (has_gpu_upload_heap) or transparent VRAM shadowing
++             * (VKD3D_DH_VRAM_SHADOW) keeps the GPU heap in VRAM without CMA pressure. */
++            if (d3d12_device_use_descriptor_heap(device) &&
++                    (device->memory_info.has_gpu_upload_heap || getenv("VKD3D_DH_VRAM_SHADOW")))
+             {
+                 VkDeviceSize useable_size =
+                     device->device_info.descriptor_heap_properties.maxResourceHeapSize -
+@@ -9328,8 +9330,8 @@ uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device,
+                 /* Meta reservation. */
+                 useable_size -= VKD3D_DESCRIPTOR_HEAP_META_DESCRIPTOR_COUNT * device->bindless_state.cbv_srv_uav_size;
+ 
+-                /* Don't report ridiculously large numbers here for safety. Limit the number of descriptors. */
+-                count = min(16000000, useable_size >> device->bindless_state.cbv_srv_uav_size_log2);
++                /* Support up to 32M descriptors (covers UE5 8M/16M power-of-2 bindless heap growth). */
++                count = min(33554432u, useable_size >> device->bindless_state.cbv_srv_uav_size_log2);
+                 assert(count >= VKD3D_MIN_VIEW_DESCRIPTOR_COUNT);
+                 return count;
+             }

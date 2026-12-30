@@ -104,8 +104,11 @@ def renderer_overrides(root, mode):
     if mode not in ("auto", "native", "builtin"):
         raise RuntimeError("RTX5070_D3D_MODE must be auto, native or builtin")
     groups = {}
-    for name in ("d3d8", "d3d9", "d3d10core", "d3d11", "d3d12", "d3d12core", "dxgi"):
+    for name in ("d3d8", "d3d9", "d3d10core", "d3d11", "d3d12", "d3d12core", "dxgi",
+                 "nvapi", "nvapi64", "nvofapi64", "nvngx", "_nvngx"):
         order = {"native": "n", "builtin": "b"}.get(mode)
+        if name in ("nvapi", "nvapi64", "nvofapi64", "nvngx", "_nvngx"):
+            order = None  # always auto-detect from staged PE header
         if order is None:
             kinds = set()
             for arch in ("x86_64-windows", "i386-windows"):
@@ -116,15 +119,17 @@ def renderer_overrides(root, mode):
                         kinds.add("b" if dll.read(16) == b"Wine builtin DLL" else "n")
                 except FileNotFoundError:
                     continue
+            if not kinds and name in ("nvapi", "nvngx", "_nvngx"):
+                continue
             # One override covers both architectures in a WoW64 session.
             order = "n,b" if len(kinds) > 1 else next(iter(kinds), "n")
         groups.setdefault(order, []).append(name)
     return ";".join(",".join(names) + "=" + order for order, names in groups.items())
 
 
-def run_wine(argv):
+def run_wine(argv, wine_env=None):
     server = os.environ["WINESERVER_BIN"]
-    wine = subprocess.Popen(argv)
+    wine = subprocess.Popen(argv, env=wine_env)
     try:
         while wine.poll() is None and not interrupted:
             time.sleep(.1)
@@ -157,6 +162,9 @@ def main(argv):
     if "NVGPU_NO_BROKER" in os.environ:
         raise RuntimeError("Wine requires the broker, unset NVGPU_NO_BROKER (use NVGPU_DIRECT=1 with NVK_USE_ARM64_THUNK=1)")
     direct_gpu = os.environ.get("NVGPU_DIRECT") == "1"
+    nvidia_linux = os.environ.get("NVK_BACKEND") == "nvidia-linux"
+    if nvidia_linux:
+        direct_gpu = True
     renderer = renderer_overrides(Path(os.environ["DLL_ROOT"]),
                                   os.environ.get("RTX5070_D3D_MODE", "auto"))
     os.environ["WINEDLLOVERRIDES"] += ";" + renderer
@@ -171,11 +179,14 @@ def main(argv):
     status = 1
     vkd_bin = os.environ.get("VKD_BIN", "")
     vkd_sock = os.environ.get("NVK_VKD_SOCK", "/tmp/nvk_vkd.sock")
-    vkd_log = os.environ.get("VKD_LOG", "/tmp/nvk_vkd.log")
+    vkd_log = os.environ.get("NV_VM_LOG", "/tmp/nvvm_vkd.log") if nvidia_linux else os.environ.get("VKD_LOG", "/tmp/nvk_vkd.log")
     use_vkd = (
-        os.environ.get("NVK_USE_ARM64_THUNK") == "1"
-        and bool(vkd_bin)
-        and os.access(vkd_bin, os.X_OK)
+        nvidia_linux
+        or (
+            os.environ.get("NVK_USE_ARM64_THUNK") == "1"
+            and bool(vkd_bin)
+            and os.access(vkd_bin, os.X_OK)
+        )
     )
     if direct_gpu and not use_vkd:
         raise RuntimeError("NVGPU_DIRECT=1 under Wine requires NVK_USE_ARM64_THUNK=1 (nvk-vkd)")
@@ -227,35 +238,46 @@ def main(argv):
                 if (use_vkd or use_vkd_dxil_only) and not vkd_ready(vkd_sock):
                     vfd = os.open(vkd_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
                     vkd_env = dict(os.environ)
-                    if use_vkd_dxil_only:
-                        vkd_env["NVK_VKD_BACKEND_LIB"] = str(vkd_mock_lib)
-                        vkd_env.pop("NVGPU_DIRECT", None)
-                        vkd_env.pop("NVGPU_NO_BROKER", None)
+                    if nvidia_linux:
+                        vkd_cmd = [
+                            os.environ["NV_VM_BIN"],
+                            os.environ["NV_VM_KERNEL"],
+                            os.environ["NV_VM_DTB"],
+                            os.environ["NV_VM_INITRD"],
+                            "--daemon",
+                            vkd_sock,
+                        ]
                     else:
-                        real_icd = os.environ.get("NVK_REAL_ICD", "")
-                        if real_icd:
-                            vkd_env["VK_DRIVER_FILES"] = real_icd
-                            vkd_env["VK_ICD_FILENAMES"] = real_icd
-                            vkd_env["NVK_REAL_ICD"] = real_icd
-                        if direct_gpu:
-                            vkd_env["NVGPU_DIRECT"] = "1"
-                            vkd_env["NVGPU_NO_BROKER"] = "1"
-                    vkd_env["NVK_NO_SHADER_OFFLOAD"] = "1"
+                        vkd_cmd = [vkd_bin, vkd_sock]
+                        if use_vkd_dxil_only:
+                            vkd_env["NVK_VKD_BACKEND_LIB"] = str(vkd_mock_lib)
+                            vkd_env.pop("NVGPU_DIRECT", None)
+                            vkd_env.pop("NVGPU_NO_BROKER", None)
+                        else:
+                            real_icd = os.environ.get("NVK_REAL_ICD", "")
+                            if real_icd:
+                                vkd_env["VK_DRIVER_FILES"] = real_icd
+                                vkd_env["VK_ICD_FILENAMES"] = real_icd
+                                vkd_env["NVK_REAL_ICD"] = real_icd
+                            if direct_gpu:
+                                vkd_env["NVGPU_DIRECT"] = "1"
+                                vkd_env["NVGPU_NO_BROKER"] = "1"
+                        vkd_env["NVK_NO_SHADER_OFFLOAD"] = "1"
                     with os.fdopen(vfd, "wb") as stream:
                         vkd_proc = subprocess.Popen(
-                            [vkd_bin, vkd_sock],
+                            vkd_cmd,
                             env=vkd_env,
                             stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
                         )
-                    vdeadline = time.monotonic() + (40 if direct_gpu else 5)
+                    vdeadline = time.monotonic() + (60 if direct_gpu else 5)
                     while not vkd_ready(vkd_sock):
                         if interrupted:
                             return 128 + interrupted
                         if vkd_proc.poll() is not None or time.monotonic() >= vdeadline:
                             raise RuntimeError(f"nvk-vkd startup failed, see {vkd_log}")
                         time.sleep(.05)
-                    mode_tag = " (direct GPU mode)" if direct_gpu else (" (dxil-only)" if use_vkd_dxil_only else "")
-                    print(f"[RTX5070] Started nvk-vkd on {vkd_sock}{mode_tag}", flush=True)
+                    mode_tag = " (NVIDIA 620.85.02 Linux VM)" if nvidia_linux else (" (direct GPU mode)" if direct_gpu else (" (dxil-only)" if use_vkd_dxil_only else ""))
+                    print(f"[RTX5070] Started {'nv-vm' if nvidia_linux else 'nvk-vkd'} on {vkd_sock}{mode_tag}", flush=True)
                 if use_shaderd and not shaderd_ready(shaderd_sock):
                     sfd = os.open(shaderd_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
                     with os.fdopen(sfd, "wb") as stream:
@@ -278,7 +300,15 @@ def main(argv):
             else:
                 print(f"[RTX5070] {'Started' if proc else 'Reusing'} broker on {path}", flush=True)
             if not interrupted:
-                status = run_wine(argv)
+                wine_env = None
+                hags_flag = os.environ.get("RTX5070_HAGS_SHIM")
+                want_hags = (hags_flag == "1") or (nvidia_linux and hags_flag != "0")
+                hags_lib = Path(__file__).resolve().parent / "hags-shim/build/libwine_hags_shim.dylib"
+                if want_hags and hags_lib.is_file():
+                    wine_env = dict(os.environ)
+                    prev = wine_env.get("DYLD_INSERT_LIBRARIES", "")
+                    wine_env["DYLD_INSERT_LIBRARIES"] = f"{hags_lib}:{prev}" if prev else str(hags_lib)
+                status = run_wine(argv, wine_env=wine_env)
         finally:
             session.close()
             if proc is not None or shaderd_proc is not None or vkd_proc is not None:

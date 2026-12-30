@@ -12,6 +12,7 @@
 /dxvk-nvapi/
 /vkquake-win64/
 /sikarugir-rtx5070-dlls/
+/d3d12-vm-dlls/
 *.tar.gz
 *.tar.xz
 *.tar.zst
@@ -19,7 +20,10 @@
 
 # Runtime caches & generated test artifacts
 /dxvk-cache/
+/dxvk-cache-nvidia/
 /vkd3d-cache/
+/vkd3d-cache-nvidia/
+/d3d12-vm-proxy/build/
 /vk-arm64-thunk/build/
 /vkd3d-arm64-offload/build/
 /nvngx/build/
@@ -32,6 +36,7 @@
 *.log
 
 # Compiled binaries
+*.a
 *.dll
 *.exe
 *.o

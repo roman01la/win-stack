@@ -1,0 +1,9 @@
+LIBRARY d3d12core.dll
+EXPORTS
+    D3D12GetInterface
+    D3D12SDKVersion DATA PRIVATE
+    D3D12VMCreateDevice
+    D3D12VMSerializeRootSignature
+    D3D12VMSerializeVersionedRootSignature
+    D3D12VMCreateRootSignatureDeserializer
+    D3D12VMCreateVersionedRootSignatureDeserializer

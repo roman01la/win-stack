@@ -60,6 +60,8 @@ enum nvk_vkd_op {
    NVK_VKD_OP_BIND_CMD_POOL_RING       = 21,
    NVK_VKD_OP_UNBIND_CMD_POOL_RING     = 22,
    NVK_VKD_OP_DRAIN_RING_SYNC          = 23,
+   NVK_VKD_OP_SETUP_DIRECT_BRIDGE      = 24,
+   NVK_VKD_OP_WAKE_GUEST               = 25,
 
    /* Host bridge introspection for zero-IPC client fast paths */
    NVK_VKD_OP_BRIDGE_QUERY_DEVICE      = 30,
@@ -118,6 +120,44 @@ struct nvk_vkd_ring_setup_resp {
    uint32_t slot_size;
    uint32_t hdr_size;
    uint32_t data_size;
+};
+
+/* Direct shared-memory VM RPC bridge (bypassing AF_UNIX hop for nvidia-linux backend) */
+struct nvk_vkd_direct_bridge_resp {
+   uint64_t ctrl_size;
+   uint32_t num_chans;
+   uint32_t chan_off;
+   uint32_t chan_stride;
+   uint32_t max_pay;
+   uint32_t big_off;
+   uint32_t big_size;
+};
+
+struct nvk_vkd_direct_ctrl_hdr {
+   volatile uint32_t magic;
+   uint32_t          version;
+   volatile uint32_t guest_ready;
+   volatile uint32_t host_stop;
+   uint64_t          ram_base;
+   uint64_t          ram_size;
+   volatile uint32_t ring_active;
+   volatile uint32_t chan_mask;
+   volatile uint32_t guest_wake_mask;
+   uint32_t          _pad[11];
+};
+
+struct nvk_vkd_direct_chan_hdr {
+   volatile uint32_t state;
+   uint32_t          op;
+   uint64_t          session_id;
+   uint32_t          req_len;
+   uint32_t          resp_len;
+   int32_t           status;
+   uint32_t          use_big;
+   uint32_t          resp_fd_kind;
+   volatile uint32_t guest_sleeping;
+   volatile uint32_t host_sleeping;
+   uint32_t          _pad[13];
 };
 
 struct nvk_vkd_bind_pool_req {

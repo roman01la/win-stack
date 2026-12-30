@@ -41,7 +41,8 @@ static void ngx_log(const char *fmt, ...)
         const char *path = getenv("NVNGX_LOG_PATH");
         if (path && *path) {
             g_log_fp = fopen(path, "a");
-        } else if (en && strcmp(en, "1") == 0) {
+        }
+        if (!g_log_fp && en && strcmp(en, "1") == 0) {
             g_log_fp = stderr;
         }
     }
@@ -249,6 +250,10 @@ static HMODULE load_snippet_dll(struct ngx_snippet *s, const NVSDK_NGX_FeatureCo
     return s->mod;
 }
 
+static NVSDK_NGX_Result ensure_d3d12_snippet(struct ngx_snippet *s);
+static NVSDK_NGX_Result ensure_d3d11_snippet(struct ngx_snippet *s);
+static NVSDK_NGX_Result ensure_vk_snippet(struct ngx_snippet *s);
+
 static void populate_base_caps(NVSDK_NGX_Parameter *params)
 {
     if (!params) return;
@@ -267,6 +272,14 @@ static void populate_base_caps(NVSDK_NGX_Parameter *params)
         struct ngx_snippet *s = &g_snippets[i];
         HMODULE m = load_snippet_dll(s, NULL);
         if (!m) continue;
+        NVSDK_NGX_Result ir = NVSDK_NGX_Result_Success;
+        if (g_d3d12_inited && !s->d3d12_inited)
+            ir = ensure_d3d12_snippet(s);
+        else if (g_vk_inited && !s->vk_inited)
+            ir = ensure_vk_snippet(s);
+        else if (g_d3d11_inited && !s->d3d11_inited)
+            ir = ensure_d3d11_snippet(s);
+
         pfn_snippet_populate_t pop = (pfn_snippet_populate_t)GetProcAddress(
             m, g_d3d12_inited ? "NVSDK_NGX_D3D12_PopulateParameters_Impl" :
                g_vk_inited    ? "NVSDK_NGX_VULKAN_PopulateParameters_Impl" :
@@ -274,6 +287,23 @@ static void populate_base_caps(NVSDK_NGX_Parameter *params)
         if (pop) {
             NVSDK_NGX_Result r = pop(params);
             ngx_log("PopulateParameters_Impl(%ls) -> 0x%x", s->dll_name, r);
+        }
+
+        const char *avail_key = NULL;
+        if (s->feature == NVSDK_NGX_Feature_SuperSampling)
+            avail_key = "SuperSampling.Available";
+        else if (s->feature == NVSDK_NGX_Feature_RayReconstruction)
+            avail_key = "SuperSamplingDenoising.Available";
+        else if (s->feature == NVSDK_NGX_Feature_FrameGeneration)
+            avail_key = "FrameGeneration.Available";
+        if (avail_key) {
+            int avail_val = 0;
+            NVSDK_NGX_Result gr = params->lpVtbl->GetI(params, avail_key, &avail_val);
+            ngx_log("cap %s get=0x%x val=%d (init=0x%x)", avail_key, gr, avail_val, ir);
+            if (NVSDK_NGX_FAILED(gr) && NVSDK_NGX_SUCCEED(ir)) {
+                params->lpVtbl->SetI(params, avail_key, 1);
+                ngx_log("cap %s defaulted to 1", avail_key);
+            }
         }
     }
 }

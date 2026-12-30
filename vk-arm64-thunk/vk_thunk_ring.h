@@ -27,6 +27,9 @@ struct nvk_vkd_ring_hdr {
    uint32_t cons_waiting;
    uint32_t closed;
    uint32_t _pad_cons;
+
+   /* Per-VkQueue async submit completion counters (slot 7 consumer -> client) */
+   alignas(128) uint64_t q_done[32];
 };
 
 _Static_assert(sizeof(struct nvk_vkd_ring_hdr) <= NVK_VKD_RING_HDR_SIZE,
@@ -44,6 +47,7 @@ struct nvk_vkd_ring_view {
    struct nvk_vkd_ring_hdr *hdr;
    uint8_t                 *data;
    uint32_t                 mask;
+   uint32_t                 is_vm;
 };
 
 static inline struct nvk_vkd_ring_view nvk_vkd_ring_slot_view(uint8_t *slab_base, uint32_t slot) {
@@ -52,6 +56,7 @@ static inline struct nvk_vkd_ring_view nvk_vkd_ring_slot_view(uint8_t *slab_base
       .hdr = (struct nvk_vkd_ring_hdr *)base,
       .data = base + NVK_VKD_RING_HDR_SIZE,
       .mask = NVK_VKD_RING_DATA_SIZE - 1U,
+      .is_vm = 0U,
    };
    return v;
 }
@@ -139,7 +144,7 @@ static inline void *nvk_vkd_ring_reserve(struct nvk_vkd_ring_view v,
 
 static inline void nvk_vkd_ring_commit(struct nvk_vkd_ring_view v, uint32_t next_wp) {
    __atomic_store_n(&v.hdr->write_pos, next_wp, __ATOMIC_RELEASE);
-   if (__atomic_load_n(&v.hdr->cons_waiting, __ATOMIC_SEQ_CST)) {
+   if (!v.is_vm && __atomic_load_n(&v.hdr->cons_waiting, __ATOMIC_SEQ_CST)) {
       os_sync_wake_by_address_any(&v.hdr->write_pos, sizeof(uint32_t),
                                   OS_SYNC_WAKE_BY_ADDRESS_SHARED);
    }
@@ -224,14 +229,15 @@ static inline bool nvk_vkd_ring_write_batch(struct nvk_vkd_ring_view v,
    return true;
 }
 
-static inline bool nvk_vkd_ring_wait_empty(struct nvk_vkd_ring_view v) {
+static inline bool nvk_vkd_ring_wait_pos(struct nvk_vkd_ring_view v, uint32_t target_wp) {
    if (!v.hdr)
       return false;
-   uint32_t wp = __atomic_load_n(&v.hdr->write_pos, __ATOMIC_ACQUIRE);
+   if ((int32_t)(__atomic_load_n(&v.hdr->read_pos, __ATOMIC_ACQUIRE) - target_wp) >= 0)
+      return true;
    uint32_t spins = 0;
    for (;;) {
       uint32_t rp = __atomic_load_n(&v.hdr->read_pos, __ATOMIC_ACQUIRE);
-      if ((int32_t)(rp - wp) >= 0)
+      if ((int32_t)(rp - target_wp) >= 0)
          return true;
       if (__atomic_load_n(&v.hdr->closed, __ATOMIC_ACQUIRE))
          return false;
@@ -241,7 +247,7 @@ static inline bool nvk_vkd_ring_wait_empty(struct nvk_vkd_ring_view v) {
       } else {
          __atomic_store_n(&v.hdr->prod_waiting, 1U, __ATOMIC_SEQ_CST);
          rp = __atomic_load_n(&v.hdr->read_pos, __ATOMIC_SEQ_CST);
-         if ((int32_t)(rp - wp) < 0 &&
+         if ((int32_t)(rp - target_wp) < 0 &&
              !__atomic_load_n(&v.hdr->closed, __ATOMIC_ACQUIRE)) {
             os_sync_wait_on_address_with_timeout(
                &v.hdr->read_pos, rp, sizeof(uint32_t),
@@ -251,6 +257,13 @@ static inline bool nvk_vkd_ring_wait_empty(struct nvk_vkd_ring_view v) {
          __atomic_store_n(&v.hdr->prod_waiting, 0U, __ATOMIC_RELAXED);
       }
    }
+}
+
+static inline bool nvk_vkd_ring_wait_empty(struct nvk_vkd_ring_view v) {
+   if (!v.hdr)
+      return false;
+   uint32_t wp = __atomic_load_n(&v.hdr->write_pos, __ATOMIC_ACQUIRE);
+   return nvk_vkd_ring_wait_pos(v, wp);
 }
 
 /* Consumer: wait for next non-wrap record, returns NULL if closed & drained. */

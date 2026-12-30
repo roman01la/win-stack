@@ -113,7 +113,7 @@ SKIP_SUBSTRINGS = (
     "ARM", "INTEL", "GOOGLE_display", "PerformanceConfiguration",
     "ExternalMemory", "ExternalSemaphore", "ExternalFence", "Video",
     "OpticalFlow", "Micromap",
-    "IndirectExecutionSet", "GeneratedCommands",
+    "GeneratedCommandsNV", "IndirectCommandsLayoutNV",
     "Tensor", "DataGraph", "ClusterAcceleration", "PartitionedAcceleration",
     "TileProperties", "ShaderEXT", "ShadersEXT", "PipelineBinary",
     "HostMappingVALVE", "MemoryMetalHandle", "ExportMetalObjects",
@@ -131,14 +131,19 @@ SKIP_SUBSTRINGS = (
 )
 
 # Extra commands that always travel via device async-control ring
+# NOTE: Keep vkDestroyImage/Buffer/Pipeline/PipelineLayout/DescriptorSetLayout
+# synchronous so they drain CTRL_RING (finishing async vkDestroyImageView/BufferView)
+# and never race with D3D12 placed-resource reuse or in-flight CMD_RING recording.
 ASYNC_CTRL_RING_CMDS = {
     "vkUpdateDescriptorSets",
     "vkUpdateDescriptorSetWithTemplate",
     "vkUpdateDescriptorSetWithTemplateKHR",
+    "vkDestroyShaderModule",
+    "vkDestroyPipelineCache",
 }
 
-# Thread-safe pipeline/shader-module/cache commands routed to auxiliary sockets
-# that never depend on queued vkUpdateDescriptorSet* commands in ctrl_ring.
+# Thread-safe commands that never depend on queued vkUpdateDescriptorSet* or
+# async vkDestroyImageView/vkDestroyBufferView calls in ctrl_ring.
 NO_CTRL_DRAIN_CMDS = {
     "vkCreateGraphicsPipelines",
     "vkCreateComputePipelines",
@@ -148,6 +153,64 @@ NO_CTRL_DRAIN_CMDS = {
     "vkDestroyShaderModule",
     "vkGetPipelineCacheData",
     "vkMergePipelineCaches",
+    "vkCreateImage",
+    "vkCreateBuffer",
+    "vkCreateBufferView",
+    "vkCreateSampler",
+    "vkCreateSamplerYcbcrConversion",
+    "vkCreateSamplerYcbcrConversionKHR",
+    "vkGetImageMemoryRequirements",
+    "vkGetImageMemoryRequirements2",
+    "vkGetImageMemoryRequirements2KHR",
+    "vkGetDeviceImageMemoryRequirements",
+    "vkGetDeviceImageMemoryRequirementsKHR",
+    "vkGetBufferMemoryRequirements",
+    "vkGetBufferMemoryRequirements2",
+    "vkGetBufferMemoryRequirements2KHR",
+    "vkGetDeviceBufferMemoryRequirements",
+    "vkGetDeviceBufferMemoryRequirementsKHR",
+    "vkBindImageMemory",
+    "vkBindImageMemory2",
+    "vkBindImageMemory2KHR",
+    "vkBindBufferMemory",
+    "vkBindBufferMemory2",
+    "vkBindBufferMemory2KHR",
+    "vkGetBufferDeviceAddress",
+    "vkGetBufferDeviceAddressKHR",
+    "vkGetBufferDeviceAddressEXT",
+    "vkGetImageSubresourceLayout",
+    "vkGetImageSubresourceLayout2",
+    "vkGetImageSubresourceLayout2KHR",
+    "vkGetImageSubresourceLayout2EXT",
+    "vkCreateFramebuffer",
+    "vkCreateRenderPass",
+    "vkCreateRenderPass2",
+    "vkCreateRenderPass2KHR",
+    "vkCreatePipelineLayout",
+    "vkCreateDescriptorSetLayout",
+    "vkCreateDescriptorPool",
+    "vkAllocateDescriptorSets",
+    "vkCreateCommandPool",
+    "vkCreateFence",
+    "vkCreateSemaphore",
+    "vkCreateEvent",
+    "vkCreateQueryPool",
+    "vkGetFenceStatus",
+    "vkWaitForFences",
+    "vkResetFences",
+    "vkGetEventStatus",
+    "vkSetEvent",
+    "vkResetEvent",
+    "vkGetDescriptorSetLayoutSupport",
+    "vkGetDescriptorSetLayoutSupportKHR",
+    "vkCreateAccelerationStructureKHR",
+    "vkGetAccelerationStructureBuildSizesKHR",
+    "vkGetAccelerationStructureDeviceAddressKHR",
+    "vkCreateIndirectCommandsLayoutEXT",
+    "vkCreateIndirectExecutionSetEXT",
+    "vkGetGeneratedCommandsMemoryRequirementsEXT",
+    "vkUpdateIndirectExecutionSetPipelineEXT",
+    "vkUpdateIndirectExecutionSetShaderEXT",
 }
 
 POD_UNIONS = {
@@ -604,6 +667,17 @@ def main():
         "VkSamplerCreateInfo", "VkSemaphoreCreateInfo", "VkSemaphoreWaitInfo",
         "VkBufferDeviceAddressInfo", "VkAccelerationStructureDeviceAddressInfoKHR",
         "VkBindBufferMemoryInfo",
+        "VkIndirectCommandsPushConstantTokenEXT",
+        "VkIndirectCommandsVertexBufferTokenEXT",
+        "VkIndirectCommandsIndexBufferTokenEXT",
+        "VkIndirectCommandsExecutionSetTokenEXT",
+        "VkIndirectExecutionSetPipelineInfoEXT",
+        "VkIndirectExecutionSetShaderInfoEXT",
+        "VkIndirectExecutionSetShaderLayoutInfoEXT",
+        "VkGeneratedCommandsPipelineInfoEXT",
+        "VkGeneratedCommandsShaderInfoEXT",
+        "VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT",
+        "VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT",
     ):
         add_struct(sn)
 
@@ -901,8 +975,30 @@ def main():
                 lines.append("      uint64_t u = _ao; memcpy(b->data + base_off + offsetof(VkWriteDescriptorSet, pTexelBufferView), &u, 8);")
                 lines.append("   } else { uint64_t u = 0; memcpy(b->data + base_off + offsetof(VkWriteDescriptorSet, pTexelBufferView), &u, 8); }")
                 continue
-            if sn == "VkCuLaunchInfoNVX" and mn in ("pParams", "pExtras"):
-                lines.append(f"   {{ uint64_t u = 0; memcpy(b->data + base_off + offsetof(VkCuLaunchInfoNVX, {mn}), &u, 8); }}")
+            if sn == "VkCuLaunchInfoNVX" and mn == "pParams":
+                lines.append("   { uint64_t u = 0; uint32_t z = 0; memcpy(b->data + base_off + offsetof(VkCuLaunchInfoNVX, pParams), &u, 8); memcpy(b->data + base_off + offsetof(VkCuLaunchInfoNVX, paramCount), &z, 4); }")
+                continue
+            if sn == "VkCuLaunchInfoNVX" and mn == "pExtras":
+                lines.append("   { uint64_t _eo = 0; uint32_t _ec = 0;")
+                lines.append("     if (s->extraCount > 0 && s->pExtras) {")
+                lines.append("        const void *const *_ex = s->pExtras; const void *_pbuf = NULL; uint32_t _psz = 0;")
+                lines.append("        for (uint32_t _ei = 0; _ei < 32 && _ex[_ei] != NULL; ) {")
+                lines.append("           if (_ex[_ei] == (const void *)1 && _ei + 1 < 32) { _pbuf = _ex[_ei + 1]; _ei += 2; }")
+                lines.append("           else if (_ex[_ei] == (const void *)2 && _ei + 1 < 32 && _ex[_ei + 1]) { memcpy(&_psz, _ex[_ei + 1], sizeof(_psz)); _ei += 2; }")
+                lines.append("           else { _ei++; }")
+                lines.append("        }")
+                lines.append("        if (_pbuf && _psz > 0 && _psz <= (1U << 20)) {")
+                lines.append("           size_t _ro = thunk_buf_reserve(b, 6 * sizeof(uint64_t) + _psz, 8);")
+                lines.append("           if (_ro) {")
+                lines.append("              uint64_t _hdr[6] = { 1ULL, 0ULL, 2ULL, 0ULL, 0ULL, (uint64_t)_psz };")
+                lines.append("              memcpy(b->data + (_ro - 1), _hdr, sizeof(_hdr));")
+                lines.append("              memcpy(b->data + (_ro - 1) + sizeof(_hdr), _pbuf, _psz);")
+                lines.append("              _eo = (uint64_t)_ro; _ec = 1U;")
+                lines.append("           }")
+                lines.append("        }")
+                lines.append("     }")
+                lines.append("     memcpy(b->data + base_off + offsetof(VkCuLaunchInfoNVX, pExtras), &_eo, 8);")
+                lines.append("     memcpy(b->data + base_off + offsetof(VkCuLaunchInfoNVX, extraCount), &_ec, 4); }")
                 continue
             if sn == "VkPushDescriptorSetWithTemplateInfo" and mn == "pData":
                 lines.append("#ifdef VK_THUNK_CLIENT_TU")
@@ -929,6 +1025,28 @@ def main():
                         lines.append("      size_t pn = thunk_pack_pnext(b, s->geometry.instances.pNext, ol); uint64_t enc = pn;")
                         lines.append("      memcpy(b->data + base_off + offsetof(VkAccelerationStructureGeometryKHR, geometry.instances.pNext), &enc, 8);")
                         lines.append("   }")
+                    elif sn == "VkIndirectCommandsLayoutTokenEXT" and mn == "data":
+                        lines.append("   if (s->type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_CONSTANT_EXT || s->type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_SEQUENCE_INDEX_EXT || s->type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_DATA_EXT || s->type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_DATA_SEQUENCE_INDEX_EXT) {")
+                        lines.append("      uint64_t u = s->data.pPushConstant ? thunk_pack_VkIndirectCommandsPushConstantTokenEXT(b, s->data.pPushConstant, NULL) : 0;")
+                        lines.append("      memcpy(b->data + base_off + offsetof(VkIndirectCommandsLayoutTokenEXT, data), &u, 8);")
+                        lines.append("   } else if (s->type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_VERTEX_BUFFER_EXT) {")
+                        lines.append("      uint64_t u = s->data.pVertexBuffer ? thunk_pack_VkIndirectCommandsVertexBufferTokenEXT(b, s->data.pVertexBuffer, NULL) : 0;")
+                        lines.append("      memcpy(b->data + base_off + offsetof(VkIndirectCommandsLayoutTokenEXT, data), &u, 8);")
+                        lines.append("   } else if (s->type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_INDEX_BUFFER_EXT) {")
+                        lines.append("      uint64_t u = s->data.pIndexBuffer ? thunk_pack_VkIndirectCommandsIndexBufferTokenEXT(b, s->data.pIndexBuffer, NULL) : 0;")
+                        lines.append("      memcpy(b->data + base_off + offsetof(VkIndirectCommandsLayoutTokenEXT, data), &u, 8);")
+                        lines.append("   } else if (s->type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_EXECUTION_SET_EXT) {")
+                        lines.append("      uint64_t u = s->data.pExecutionSet ? thunk_pack_VkIndirectCommandsExecutionSetTokenEXT(b, s->data.pExecutionSet, NULL) : 0;")
+                        lines.append("      memcpy(b->data + base_off + offsetof(VkIndirectCommandsLayoutTokenEXT, data), &u, 8);")
+                        lines.append("   } else { uint64_t u = 0; memcpy(b->data + base_off + offsetof(VkIndirectCommandsLayoutTokenEXT, data), &u, 8); }")
+                    elif sn == "VkIndirectExecutionSetCreateInfoEXT" and mn == "info":
+                        lines.append("   if (s->type == VK_INDIRECT_EXECUTION_SET_INFO_TYPE_PIPELINES_EXT) {")
+                        lines.append("      uint64_t u = s->info.pPipelineInfo ? thunk_pack_VkIndirectExecutionSetPipelineInfoEXT(b, s->info.pPipelineInfo, NULL) : 0;")
+                        lines.append("      memcpy(b->data + base_off + offsetof(VkIndirectExecutionSetCreateInfoEXT, info), &u, 8);")
+                        lines.append("   } else if (s->type == VK_INDIRECT_EXECUTION_SET_INFO_TYPE_SHADER_OBJECTS_EXT) {")
+                        lines.append("      uint64_t u = s->info.pShaderInfo ? thunk_pack_VkIndirectExecutionSetShaderInfoEXT(b, s->info.pShaderInfo, NULL) : 0;")
+                        lines.append("      memcpy(b->data + base_off + offsetof(VkIndirectExecutionSetCreateInfoEXT, info), &u, 8);")
+                        lines.append("   } else { uint64_t u = 0; memcpy(b->data + base_off + offsetof(VkIndirectExecutionSetCreateInfoEXT, info), &u, 8); }")
                     elif sn == "VkPhysicalDeviceLayeredApiVulkanPropertiesKHR" and mn == "properties":
                         lines.append("   { VkPhysicalDeviceProperties2 *_p2 = (VkPhysicalDeviceProperties2 *)(b->data + base_off + offsetof(VkPhysicalDeviceLayeredApiVulkanPropertiesKHR, properties)); memset(_p2, 0, sizeof(*_p2)); _p2->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2; }")
                     elif not (mt in unions):
@@ -1045,8 +1163,19 @@ def main():
             if sn == "VkWriteDescriptorSet" and mn == "pTexelBufferView":
                 lines.append("   if (s->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || s->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) { if (s->pTexelBufferView && !thunk_reloc_ptr(base, total, (void **)&s->pTexelBufferView, (size_t)s->descriptorCount * sizeof(VkBufferView))) return false; } else { s->pTexelBufferView = NULL; }")
                 continue
-            if sn == "VkCuLaunchInfoNVX" and mn in ("pParams", "pExtras"):
-                lines.append(f"   s->{mn} = NULL;")
+            if sn == "VkCuLaunchInfoNVX" and mn == "pParams":
+                lines.append("   s->pParams = NULL; s->paramCount = 0;")
+                continue
+            if sn == "VkCuLaunchInfoNVX" and mn == "pExtras":
+                lines.append("   if (s->pExtras) {")
+                lines.append("      if (!thunk_reloc_ptr(base, total, (void **)&s->pExtras, 6 * sizeof(uint64_t))) return false;")
+                lines.append("      uint64_t *_hdr = (uint64_t *)(uintptr_t)s->pExtras;")
+                lines.append("      size_t _off0 = (size_t)((const uint8_t *)_hdr - base);")
+                lines.append("      if (_hdr[0] != 1ULL || _hdr[2] != 2ULL || _hdr[4] != 0ULL || _hdr[5] > total - _off0 - 6 * sizeof(uint64_t)) return false;")
+                lines.append("      _hdr[1] = (uintptr_t)(_hdr + 6);")
+                lines.append("      _hdr[3] = (uintptr_t)&_hdr[5];")
+                lines.append("      s->extraCount = 1;")
+                lines.append("   } else { s->extraCount = 0; }")
                 continue
             if sn == "VkPushDescriptorSetWithTemplateInfo" and mn == "pData":
                 lines.append("   if (s->pData) { if (!thunk_reloc_ptr(base, total, (void **)&s->pData, 0)) return false; }")
@@ -1061,6 +1190,22 @@ def main():
                     lines.append("   if (s->geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR) { if (!thunk_reloc_pnext(base, total, (void **)&s->geometry.triangles.pNext)) return false; }")
                     lines.append("   else if (s->geometryType == VK_GEOMETRY_TYPE_AABBS_KHR) { if (!thunk_reloc_pnext(base, total, (void **)&s->geometry.aabbs.pNext)) return false; }")
                     lines.append("   else if (s->geometryType == VK_GEOMETRY_TYPE_INSTANCES_KHR) { if (!thunk_reloc_pnext(base, total, (void **)&s->geometry.instances.pNext)) return false; }")
+                elif sn == "VkIndirectCommandsLayoutTokenEXT" and mn == "data":
+                    lines.append("   if (s->type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_CONSTANT_EXT || s->type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_SEQUENCE_INDEX_EXT || s->type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_DATA_EXT || s->type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_DATA_SEQUENCE_INDEX_EXT) {")
+                    lines.append("      if (s->data.pPushConstant) { if (!thunk_reloc_ptr(base, total, (void **)&s->data.pPushConstant, sizeof(VkIndirectCommandsPushConstantTokenEXT))) return false; }")
+                    lines.append("   } else if (s->type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_VERTEX_BUFFER_EXT) {")
+                    lines.append("      if (s->data.pVertexBuffer) { if (!thunk_reloc_ptr(base, total, (void **)&s->data.pVertexBuffer, sizeof(VkIndirectCommandsVertexBufferTokenEXT))) return false; }")
+                    lines.append("   } else if (s->type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_INDEX_BUFFER_EXT) {")
+                    lines.append("      if (s->data.pIndexBuffer) { if (!thunk_reloc_ptr(base, total, (void **)&s->data.pIndexBuffer, sizeof(VkIndirectCommandsIndexBufferTokenEXT))) return false; }")
+                    lines.append("   } else if (s->type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_EXECUTION_SET_EXT) {")
+                    lines.append("      if (s->data.pExecutionSet) { if (!thunk_reloc_ptr(base, total, (void **)&s->data.pExecutionSet, sizeof(VkIndirectCommandsExecutionSetTokenEXT))) return false; }")
+                    lines.append("   } else { memset(&s->data, 0, sizeof(s->data)); }")
+                elif sn == "VkIndirectExecutionSetCreateInfoEXT" and mn == "info":
+                    lines.append("   if (s->type == VK_INDIRECT_EXECUTION_SET_INFO_TYPE_PIPELINES_EXT) {")
+                    lines.append("      if (s->info.pPipelineInfo) { if (!thunk_reloc_ptr(base, total, (void **)&s->info.pPipelineInfo, sizeof(VkIndirectExecutionSetPipelineInfoEXT))) return false; if (!thunk_reloc_VkIndirectExecutionSetPipelineInfoEXT(base, total, (VkIndirectExecutionSetPipelineInfoEXT *)s->info.pPipelineInfo)) return false; }")
+                    lines.append("   } else if (s->type == VK_INDIRECT_EXECUTION_SET_INFO_TYPE_SHADER_OBJECTS_EXT) {")
+                    lines.append("      if (s->info.pShaderInfo) { if (!thunk_reloc_ptr(base, total, (void **)&s->info.pShaderInfo, sizeof(VkIndirectExecutionSetShaderInfoEXT))) return false; if (!thunk_reloc_VkIndirectExecutionSetShaderInfoEXT(base, total, (VkIndirectExecutionSetShaderInfoEXT *)s->info.pShaderInfo)) return false; }")
+                    lines.append("   } else { memset(&s->info, 0, sizeof(s->info)); }")
                 elif real_struct(mt) in reachable_structs and struct_has_ptrs(mt) and mt not in unions:
                     rt = real_struct(mt)
                     lines.append(f"   if (!thunk_reloc_{rt}(base, total, ({rt} *)&s->{mn})) return false;")
@@ -1202,6 +1347,46 @@ def main():
                     two_call = (pa, pb)
 
         # Build client local argument header struct
+        # Fast direct-to-tape path for scalar-only CMD_RING commands (80+ hot vkCmd*:
+        # DrawIndexed, Draw, Dispatch, BindPipeline, BindIndexBuffer, DrawIndexedIndirectCount,
+        # DispatchIndirect, DrawMeshTasks*, Begin/EndQuery, SetPrimitiveTopology, etc.).
+        # Skips _stack[4096], thunk_buf, memset, and double-memcpy under Rosetta 2!
+        is_scalar_cmd = (
+            route == "CMD_RING"
+            and first_ty == "VkCommandBuffer"
+            and ret == "void"
+            and cname not in ("vkCmdExecuteCommands", "vkCmdPreprocessGeneratedCommandsEXT")
+            and all(p["ptr_depth"] == 0 and not p["fixed_len"] for p in params[1:])
+        )
+        if is_scalar_cmd:
+            hdr_fields = []
+            for p in params:
+                hdr_fields.append(f"{p['type']} {p['name']};")
+            dname = params[0]["name"]
+            cl_lines.append(f"   typedef struct {{ {' '.join(hdr_fields)} }} _a_t;")
+            cl_lines.append(f"   struct thunk_cmdbuf *_cb = (struct thunk_cmdbuf *){dname};")
+            cl_lines.append(f"   _a_t *_ap = (_a_t *)thunk_tape_alloc_direct(_cb, VK_THUNK_FN_{cname}, (uint32_t)sizeof(_a_t));")
+            cl_lines.append(f"   _a_t _fb; _a_t *_p = _ap ? _ap : &_fb;")
+            cl_lines.append(f"   _p->{dname} = (VkCommandBuffer)_cb->hdr.remote;")
+            for p in params[1:]:
+                pn, pt = p["name"], p["type"]
+                if pt in DISPATCHABLE_TYPES:
+                    cl_lines.append(f"   _p->{pn} = {pn} ? (({pt})((struct thunk_disp_hdr *){pn})->remote) : VK_NULL_HANDLE;")
+                else:
+                    cl_lines.append(f"   _p->{pn} = {pn};")
+            cl_lines.append(f"   if (!_ap) thunk_send_cmd_ring(_cb, VK_THUNK_FN_{cname}, &_fb, (uint32_t)sizeof(_a_t));")
+            cl_lines.append("}")
+            lookup_entries.append(f"   if (strcmp(name, \"{cname}\") == 0) return (PFN_vkVoidFunction)thunk_{cname};")
+            sv_cases.append(f"   case VK_THUNK_FN_{cname}: {{")
+            sv_cases.append(f"      if (!p->{cname}) {{ if (out_ret_val) *out_ret_val = VK_ERROR_EXTENSION_NOT_PRESENT; return -ENOTSUP; }}")
+            sv_cases.append(f"      struct {{ {' '.join(hdr_fields)} }} _a;")
+            sv_cases.append("      if (req_len < sizeof(_a)) return -EINVAL;")
+            sv_cases.append("      memcpy(&_a, req, sizeof(_a));")
+            sv_cases.append(f"      p->{cname}({', '.join('_a.' + p['name'] for p in params)});")
+            sv_cases.append("      return 0;")
+            sv_cases.append("   }")
+            continue
+
         cl_lines.append("   uint8_t _stack[4096];")
         cl_lines.append("   struct thunk_buf _b; thunk_buf_init_stack(&_b, _stack, sizeof(_stack));")
         out_list_needed = any(
@@ -1375,12 +1560,29 @@ def main():
 
         # Client dispatch
         if route == "CMD_RING":
+            if cname == "vkCmdPreprocessGeneratedCommandsEXT":
+                cl_lines.append("   if (stateCommandBuffer) {")
+                cl_lines.append("      struct thunk_cmdbuf *_scb = (struct thunk_cmdbuf *)stateCommandBuffer;")
+                cl_lines.append("      thunk_flush_cmd_tape(_cb);")
+                cl_lines.append("      if (_scb->ring_slot != _cb->ring_slot) thunk_drain_cmd_ring(_scb);")
+                cl_lines.append("      else thunk_flush_cmd_tape(_scb);")
+                cl_lines.append("   }")
             cl_lines.append(f"   thunk_send_cmd_ring(_cb, VK_THUNK_FN_{cname}, _b.data, (uint32_t)_b.len);")
+            if cname == "vkCmdPreprocessGeneratedCommandsEXT":
+                cl_lines.append("   if (stateCommandBuffer) {")
+                cl_lines.append("      struct thunk_cmdbuf *_scb = (struct thunk_cmdbuf *)stateCommandBuffer;")
+                cl_lines.append("      if (_scb->ring_slot != _cb->ring_slot) thunk_drain_cmd_ring(_cb);")
+                cl_lines.append("      else thunk_flush_cmd_tape(_cb);")
+                cl_lines.append("   }")
             cl_lines.append("   thunk_buf_fini(&_b);")
             if ret == "VkResult":
                 cl_lines.append("   return VK_SUCCESS;")
             cl_lines.append("}")
         elif route == "CTRL_RING":
+            if cname == "vkDestroyBuffer":
+                cl_lines.append("   if (buffer) thunk_cache_buffer_destroy(_dev, buffer);")
+            elif cname == "vkDestroyImage":
+                cl_lines.append("   if (image) thunk_cache_image_destroy(_dev, image);")
             cl_lines.append(f"   thunk_send_ctrl_ring(_dev, VK_THUNK_FN_{cname}, _b.data, (uint32_t)_b.len);")
             cl_lines.append("   thunk_buf_fini(&_b);")
             cl_lines.append("}")
@@ -1390,9 +1592,13 @@ def main():
                 cl_lines.append("   thunk_drain_cmd_ring(_cb);")
                 cl_lines.append("   struct thunk_conn *_conn = _cb->dev->conn;")
             elif first_ty == "VkQueue":
+                if cname == "vkQueueBindSparse":
+                    cl_lines.append("   thunk_drain_submit_ring(_q->dev);")
+                    cl_lines.append("   thunk_drain_ctrl_ring(_q->dev);")
                 cl_lines.append("   struct thunk_conn *_conn = _q->dev->conn;")
             elif first_ty == "VkDevice":
                 if cname == "vkGetQueryPoolResults":
+                    cl_lines.append("   thunk_drain_submit_ring(_dev);")
                     cl_lines.append("   thunk_drain_all_cmd_rings(_dev);")
                 if cname not in NO_CTRL_DRAIN_CMDS:
                     cl_lines.append("   thunk_drain_ctrl_ring(_dev);")
@@ -1438,6 +1644,8 @@ def main():
                 cl_lines.append("   if (_rc == 0 && _vres == VK_SUCCESS && pBuffer && *pBuffer) thunk_cache_buffer_create(_dev, *pBuffer, pCreateInfo);")
             elif cname == "vkDestroyBuffer":
                 cl_lines.append("   if (buffer) thunk_cache_buffer_destroy(_dev, buffer);")
+            elif cname == "vkDestroyImage":
+                cl_lines.append("   if (image) thunk_cache_image_destroy(_dev, image);")
             elif cname == "vkCreateAccelerationStructureKHR":
                 cl_lines.append("   if (_rc == 0 && _vres == VK_SUCCESS && pAccelerationStructure && *pAccelerationStructure) thunk_cache_as_create(_dev, *pAccelerationStructure);")
             elif cname == "vkDestroyAccelerationStructureKHR":

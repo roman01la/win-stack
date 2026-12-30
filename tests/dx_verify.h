@@ -133,7 +133,10 @@ static int check_vulkan(UINT vendor, UINT device, LUID luid) {
         if (p->vendorID != vendor || p->deviceID != device) continue;
         if (id.deviceLUIDValid && memcmp(&luid, id.deviceLUID, VK_LUID_SIZE)) continue;
         matches++;
-        nvk = driver.driverID == VK_DRIVER_ID_MESA_NVK;
+        const char *bk = getenv("NVK_BACKEND");
+        int expect_nv = bk && strcmp(bk, "nvidia-linux") == 0;
+        nvk = expect_nv ? (driver.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY)
+                        : (driver.driverID == VK_DRIVER_ID_MESA_NVK);
     }
 done:
     if (destroy) destroy(instance, NULL);

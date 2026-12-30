@@ -9,9 +9,79 @@
 
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+
+static uint64_t thunk_now_ns(void) {
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void thunk_maybe_dump_frame(const uint8_t *cpu_ptr, uint32_t width, uint32_t height,
+                                   uint32_t row_pitch, bool packed_422, MTLPixelFormat pfmt) {
+   if (access("/tmp/nvgpu_dump_frame", F_OK) != 0)
+      return;
+   FILE *fp = fopen("/tmp/nvgpu_frame.ppm.tmp", "wb");
+   if (!fp) {
+      unlink("/tmp/nvgpu_dump_frame");
+      return;
+   }
+   fprintf(fp, "P6\n%u %u\n255\n", width, height);
+   uint8_t *row = (uint8_t *)malloc((size_t)width * 3U);
+   if (row) {
+      bool is_rgb10a2 = (pfmt == MTLPixelFormatRGB10A2Unorm);
+      bool is_rgba8 = (pfmt == MTLPixelFormatRGBA8Unorm || pfmt == MTLPixelFormatRGBA8Unorm_sRGB);
+      for (uint32_t y = 0; y < height; y++) {
+         if (packed_422) {
+            const uint32_t *src = (const uint32_t *)(cpu_ptr + (size_t)y * row_pitch);
+            for (uint32_t x = 0; x < width; x++) {
+               uint32_t w = src[x >> 1];
+               int Y  = (int)((w >> ((x & 1U) ? 8U : 0U)) & 0xFFU);
+               int Co = ((int)((w >> 16U) & 0xFFU) - 128) << 1;
+               int Cg = ((int)((w >> 24U) & 0xFFU) - 128) << 1;
+               int t  = Y - (Cg >> 1);
+               int b  = t - (Co >> 1);
+               int r  = b + Co;
+               int g  = Cg + t;
+               row[x * 3 + 0] = (uint8_t)(r < 0 ? 0 : (r > 255 ? 255 : r));
+               row[x * 3 + 1] = (uint8_t)(g < 0 ? 0 : (g > 255 ? 255 : g));
+               row[x * 3 + 2] = (uint8_t)(b < 0 ? 0 : (b > 255 ? 255 : b));
+            }
+         } else if (is_rgb10a2) {
+            const uint32_t *src = (const uint32_t *)(cpu_ptr + (size_t)y * row_pitch);
+            for (uint32_t x = 0; x < width; x++) {
+               uint32_t w = src[x];
+               row[x * 3 + 0] = (uint8_t)((w & 0x3FFU) >> 2);
+               row[x * 3 + 1] = (uint8_t)(((w >> 10U) & 0x3FFU) >> 2);
+               row[x * 3 + 2] = (uint8_t)(((w >> 20U) & 0x3FFU) >> 2);
+            }
+         } else if (is_rgba8) {
+            const uint8_t *src = cpu_ptr + (size_t)y * row_pitch;
+            for (uint32_t x = 0; x < width; x++) {
+               row[x * 3 + 0] = src[x * 4 + 0];
+               row[x * 3 + 1] = src[x * 4 + 1];
+               row[x * 3 + 2] = src[x * 4 + 2];
+            }
+         } else {
+            const uint8_t *src = cpu_ptr + (size_t)y * row_pitch;
+            for (uint32_t x = 0; x < width; x++) {
+               row[x * 3 + 0] = src[x * 4 + 2];
+               row[x * 3 + 1] = src[x * 4 + 1];
+               row[x * 3 + 2] = src[x * 4 + 0];
+            }
+         }
+         fwrite(row, 1, (size_t)width * 3U, fp);
+      }
+      free(row);
+   }
+   fclose(fp);
+   rename("/tmp/nvgpu_frame.ppm.tmp", "/tmp/nvgpu_frame.ppm");
+   unlink("/tmp/nvgpu_dump_frame");
+}
 
 struct nvk_thunk_metal_ctx {
    CAMetalLayer              *layer;
@@ -23,6 +93,10 @@ struct nvk_thunk_metal_ctx {
    id<MTLRenderPipelineState> unpackPSO[4];
    MTLPixelFormat             unpackFmt[4];
    uint32_t                   unpackPSOCount;
+   bool                       fps_log_enabled;
+   uint64_t                   fps_win_start_ns;
+   uint64_t                   fps_blit_ns_sum;
+   uint32_t                   fps_frames;
 };
 
 static const char *k_wsi_ycocg422_msl =
@@ -167,6 +241,9 @@ struct nvk_thunk_metal_ctx *nvk_thunk_metal_ctx_create(const void *ca_metal_laye
    @autoreleasepool {
       struct nvk_thunk_metal_ctx *ctx = calloc(1, sizeof(*ctx));
       if (!ctx) return NULL;
+      const char *fenv = getenv("NVGPU_WSI_FPS_LOG");
+      ctx->fps_log_enabled = (fenv && fenv[0] != '0' && fenv[0] != '\0');
+      ctx->fps_win_start_ns = thunk_now_ns();
       ctx->layer = [(CAMetalLayer *)ca_metal_layer retain];
       ctx->device = MTLCreateSystemDefaultDevice();
       ctx->queue = ctx->device ? [ctx->device newCommandQueue] : nil;
@@ -234,6 +311,8 @@ void nvk_thunk_metal_blit_and_present_ex(struct nvk_thunk_metal_ctx *ctx,
                                          bool packed_422, bool is_srgb) {
    if (!ctx || !ctx->layer || !ctx->queue || !cpu_ptr)
       return;
+   thunk_maybe_dump_frame((const uint8_t *)cpu_ptr, width, height, row_pitch, packed_422, ctx->layer.pixelFormat);
+   uint64_t t0 = ctx->fps_log_enabled ? thunk_now_ns() : 0;
    @autoreleasepool {
       id<CAMetalDrawable> drawable = [ctx->layer nextDrawable];
       if (!drawable)
@@ -292,6 +371,24 @@ void nvk_thunk_metal_blit_and_present_ex(struct nvk_thunk_metal_ctx *ctx,
       }
       [cb presentDrawable:drawable];
       [cb commit];
+   }
+   if (ctx->fps_log_enabled) {
+      uint64_t now = thunk_now_ns();
+      ctx->fps_blit_ns_sum += (now - t0);
+      ctx->fps_frames++;
+      uint64_t dt_ns = now - ctx->fps_win_start_ns;
+      if (dt_ns >= 2000000000ULL && ctx->fps_frames > 0) {
+         double dt_s = (double)dt_ns * 1e-9;
+         double fps = (double)ctx->fps_frames / dt_s;
+         double frame_ms = (dt_s * 1000.0) / (double)ctx->fps_frames;
+         double blit_ms = ((double)ctx->fps_blit_ns_sum * 1e-6) / (double)ctx->fps_frames;
+         fprintf(stderr, "[wsi-fps] %ux%u: %.2f FPS (%.2f ms/frame, metal_blit=%.2f ms)\n",
+                 width, height, fps, frame_ms, blit_ms);
+         fflush(stderr);
+         ctx->fps_win_start_ns = now;
+         ctx->fps_blit_ns_sum = 0;
+         ctx->fps_frames = 0;
+      }
    }
 }
 
