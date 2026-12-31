@@ -665,6 +665,7 @@ struct nvk_thunk_mac_fg {
    NSUInteger                  splatBytes;
    id<MTLBuffer>               sadBuf;
    uint32_t                    width, height;
+   uint32_t                    pyr_base_shift;
    MTLPixelFormat              fmt;
    uint32_t                    curr_idx;
    uint32_t                    valid_frames;
@@ -740,9 +741,11 @@ static bool mac_fg_ensure_tex(struct nvk_thunk_mac_fg *fg, uint32_t w, uint32_t 
    }
    fg->interpTex = [fg->device newTextureWithDescriptor:fd];
 
+   uint32_t bshift = (w > 2560U || h > 1600U) ? 2U : 1U;
+   fg->pyr_base_shift = bshift;
    uint32_t lw[FG_PYR_LEVELS], lh[FG_PYR_LEVELS];
    for (int l = 0; l < FG_PYR_LEVELS; l++) {
-      uint32_t div = 2U << l; /* 2, 4, 8, 16, 32, 64 */
+      uint32_t div = (1U << bshift) << l; /* <=1440p: 2..64, >1440p: 4..128 */
       lw[l] = (w + div - 1U) / div;
       lh[l] = (h + div - 1U) / div;
       if (lw[l] < 4U) lw[l] = 4U;
@@ -770,9 +773,15 @@ static bool mac_fg_ensure_tex(struct nvk_thunk_mac_fg *fg, uint32_t w, uint32_t 
    fg->midFlow0Tex = [fg->device newTextureWithDescriptor:md];
    fg->midFlow1Tex = [fg->device newTextureWithDescriptor:md];
 
+   /* Keep UI/HUD confidence map at 1/2 full res regardless of pyr_base_shift:
+    * fg_update_ui samples exact 2x2 full-resolution subpixels per texel. */
+   uint32_t uw = (w + 1U) / 2U;
+   uint32_t uh = (h + 1U) / 2U;
+   if (uw < 4U) uw = 4U;
+   if (uh < 4U) uh = 4U;
    MTLTextureDescriptor *ud = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
-                                                                                 width:lw[0]
-                                                                                height:lh[0]
+                                                                                 width:uw
+                                                                                height:uh
                                                                              mipmapped:NO];
    ud.storageMode = MTLStorageModePrivate;
    ud.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
@@ -1020,6 +1029,8 @@ void *nvk_thunk_mac_fg_finish_and_present(struct nvk_thunk_mac_fg *fg,
                                           void *user_ctx) {
    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)mtl_cmd_buf;
    id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)ca_drawable;
+   id<MTLTexture> draw_tex = drawable.texture;
+   if (!draw_tex) return NULL;
    uint32_t ci = fg->curr_idx;
    uint32_t pi = ci ^ 1U;
 
@@ -1169,7 +1180,7 @@ void *nvk_thunk_mac_fg_finish_and_present(struct nvk_thunk_mac_fg *fg,
       [cenc setTexture:fg->uiConfTex[ci] atIndex:3];
       [cenc setBuffer:fg->sadBuf offset:0 atIndex:0];
       [cenc setBytes:&l3_pixels length:sizeof(l3_pixels) atIndex:1];
-      dispatch_2d(cenc, fg->pso_ui, lw0, lh0);
+      dispatch_2d(cenc, fg->pso_ui, (uint32_t)fg->uiConfTex[0].width, (uint32_t)fg->uiConfTex[0].height);
 
       /* 6. Synthesize full-resolution midpoint frame T_{n-0.5} */
       uint32_t params[4] = { fg->width, fg->height, l3_pixels, 0U };
@@ -1186,8 +1197,8 @@ void *nvk_thunk_mac_fg_finish_and_present(struct nvk_thunk_mac_fg *fg,
    [cenc endEncoding];
 
    if (!emit_interp) {
-      out_fn(user_ctx, (void *)cb, (void *)fg->histTex[ci], (void *)drawable.texture);
-      return (void *)drawable.texture;
+      out_fn(user_ctx, (void *)cb, (void *)fg->histTex[ci], (void *)draw_tex);
+      return (void *)draw_tex;
    }
 
    /* Snapshot T_n into rotating 2-slot pacedRealTex so next frame cannot overwrite it */
@@ -1206,13 +1217,13 @@ void *nvk_thunk_mac_fg_finish_and_present(struct nvk_thunk_mac_fg *fg,
    [benc endEncoding];
 
    /* Immediate midpoint present on cb0 */
-   out_fn(user_ctx, (void *)cb, (void *)fg->interpTex, (void *)drawable.texture);
+   out_fn(user_ctx, (void *)cb, (void *)fg->interpTex, (void *)draw_tex);
 
    if (!want_dump_wait) {
       uint64_t expected_gen = __atomic_load_n(&fg->pace_gen, __ATOMIC_ACQUIRE);
       uint64_t half_dt_ns = (uint64_t)((double)fg->ema_dt_ns * 0.50);
       if (half_dt_ns < 2000000ULL) half_dt_ns = 2000000ULL;
-      if (half_dt_ns > 20000000ULL) half_dt_ns = 2000000ULL;
+      if (half_dt_ns > 20000000ULL) half_dt_ns = 20000000ULL;
       uint64_t target_mach = mach_absolute_time() + mac_fg_ns_to_mach(half_dt_ns, &fg->tb);
       dispatch_async(fg->pace_q, ^{
          if (__atomic_load_n(&fg->pace_gen, __ATOMIC_ACQUIRE) != expected_gen)
@@ -1223,13 +1234,15 @@ void *nvk_thunk_mac_fg_finish_and_present(struct nvk_thunk_mac_fg *fg,
          @autoreleasepool {
             id<CAMetalDrawable> d1 = [fg->layer nextDrawable];
             if (!d1) return;
+            id<MTLTexture> d1_tex = d1.texture;
+            if (!d1_tex) return;
             id<MTLCommandBuffer> cb1 = [fg->queue commandBuffer];
             if (!cb1) return;
-            out_fn(user_ctx, (void *)cb1, (void *)real_snap, (void *)d1.texture);
+            out_fn(user_ctx, (void *)cb1, (void *)real_snap, (void *)d1_tex);
             [cb1 presentDrawable:d1];
             [cb1 commit];
          }
       });
    }
-   return (void *)drawable.texture;
+   return (void *)draw_tex;
 }

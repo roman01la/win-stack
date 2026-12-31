@@ -86,10 +86,39 @@ int main(void)
         assert(iv == i * 3);
     }
 
-    /* Reset clears entries */
+    /* Bidirectional EParameter (#\xNN) <-> canonical string mapping */
+    p->lpVtbl->SetI(p, "SuperSampling.Available", 1);
+    iv = 0;
+    assert(p->lpVtbl->GetI(p, "#\x01", &iv) == NVSDK_NGX_Result_Success && iv == 1);
+
+    p->lpVtbl->SetUI(p, "#\x10", 1280);
+    uv = 0;
+    assert(p->lpVtbl->GetUI(p, "Width", &uv) == NVSDK_NGX_Result_Success && uv == 1280u);
+
+    p->lpVtbl->SetI(p, "PerfQualityValue", 2);
+    iv = -1;
+    assert(p->lpVtbl->GetI(p, "#\x3f", &iv) == NVSDK_NGX_Result_Success && iv == 2);
+
+    int cb_dlss = 101;
+    int cb_dlssg = 202;
+    p->lpVtbl->SetVoidPointer(p, "#\x3e", &cb_dlss);
+    pv = NULL;
+    assert(p->lpVtbl->GetVoidPointer(p, "DLSSOptimalSettingsCallback", &pv) == NVSDK_NGX_Result_Success);
+    assert(pv == &cb_dlss);
+    p->lpVtbl->SetVoidPointer(p, "DLSSG.GetCurrentSettingsCallback", &cb_dlssg);
+
+    /* Reset clears non-callback entries while preserving *Callback pointers */
     p->lpVtbl->Reset(p);
     assert(p->lpVtbl->GetI(p, "key_0", &iv) == NVSDK_NGX_Result_FAIL_UnsupportedParameter);
     assert(p->lpVtbl->GetF(p, "DLSS.Pre.Exposure", &fv) == NVSDK_NGX_Result_FAIL_UnsupportedParameter);
+    assert(p->lpVtbl->GetI(p, "SuperSampling.Available", &iv) == NVSDK_NGX_Result_FAIL_UnsupportedParameter);
+    assert(p->lpVtbl->GetUI(p, "Width", &uv) == NVSDK_NGX_Result_FAIL_UnsupportedParameter);
+    pv = NULL;
+    assert(p->lpVtbl->GetVoidPointer(p, "DLSSOptimalSettingsCallback", &pv) == NVSDK_NGX_Result_Success);
+    assert(pv == &cb_dlss);
+    pv = NULL;
+    assert(p->lpVtbl->GetVoidPointer(p, "DLSSG.GetCurrentSettingsCallback", &pv) == NVSDK_NGX_Result_Success);
+    assert(pv == &cb_dlssg);
 
     ngx_params_destroy(p);
     printf("test_ngx_params: ALL CHECKS PASSED\n");

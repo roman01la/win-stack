@@ -57,8 +57,98 @@ struct ngx_params_impl {
     size_t cap;
 };
 
+static const char *const g_eparam_table[0x48] = {
+    [0x01] = "SuperSampling.Available",
+    [0x02] = "InPainting.Available",
+    [0x03] = "ImageSuperResolution.Available",
+    [0x04] = "SlowMotion.Available",
+    [0x05] = "VideoSuperResolution.Available",
+    [0x09] = "ImageSignalProcessing.Available",
+    [0x0a] = "ImageSuperResolution.ScaleFactor.2.1",
+    [0x0b] = "ImageSuperResolution.ScaleFactor.3.1",
+    [0x0c] = "ImageSuperResolution.ScaleFactor.3.2",
+    [0x0d] = "ImageSuperResolution.ScaleFactor.4.3",
+    [0x0e] = "NumFrames",
+    [0x0f] = "Scale",
+    [0x10] = "Width",
+    [0x11] = "Height",
+    [0x12] = "OutWidth",
+    [0x13] = "OutHeight",
+    [0x14] = "Sharpness",
+    [0x15] = "Scratch",
+    [0x16] = "Scratch.SizeInBytes",
+    [0x17] = "EvaluationNode",
+    [0x18] = "Input1",
+    [0x19] = "Input1.Format",
+    [0x1a] = "Input1.SizeInBytes",
+    [0x1b] = "Input2",
+    [0x1c] = "Input2.Format",
+    [0x1d] = "Input2.SizeInBytes",
+    [0x1e] = "Color",
+    [0x1f] = "Color.Format",
+    [0x20] = "Color.SizeInBytes",
+    [0x21] = "Albedo",
+    [0x22] = "Output",
+    [0x23] = "Output.Format",
+    [0x24] = "Output.SizeInBytes",
+    [0x25] = "Reset",
+    [0x26] = "BlendFactor",
+    [0x27] = "MotionVectors",
+    [0x28] = "Rect.X",
+    [0x29] = "Rect.Y",
+    [0x2a] = "Rect.W",
+    [0x2b] = "Rect.H",
+    [0x2c] = "MV.Scale.X",
+    [0x2d] = "MV.Scale.Y",
+    [0x2e] = "Model",
+    [0x2f] = "Format",
+    [0x30] = "SizeInBytes",
+    [0x31] = "ResourceAllocCallback",
+    [0x32] = "BufferAllocCallback",
+    [0x33] = "Tex2DAllocCallback",
+    [0x34] = "ResourceReleaseCallback",
+    [0x35] = "CreationNodeMask",
+    [0x36] = "VisibilityNodeMask",
+    [0x37] = "PreviousOutput",
+    [0x38] = "MV.Offset.X",
+    [0x39] = "MV.Offset.Y",
+    [0x3a] = "Hint.UseFireflySwatter",
+    [0x3b] = "ResourceWidth",
+    [0x3c] = "ResourceHeight",
+    [0x3d] = "Depth",
+    [0x3e] = "DLSSOptimalSettingsCallback",
+    [0x3f] = "PerfQualityValue",
+    [0x40] = "RTXValue",
+    [0x41] = "DLSSMode",
+    [0x42] = "DeepResolve.Available",
+    [0x44] = "Snippet.OptLevel",
+    [0x45] = "Snippet.IsDevBranch",
+    [0x46] = "DeepDVC.Available",
+    [0x47] = "Graphics.API",
+};
+
+static const char *canonicalize_key(const char *name)
+{
+    if (name && name[0] == '#' && (unsigned char)name[1] <= 0x47U && name[2] == '\0') {
+        const char *mapped = g_eparam_table[(unsigned char)name[1]];
+        if (mapped)
+            return mapped;
+    }
+    return name;
+}
+
+static int key_ends_with(const char *key, const char *suffix)
+{
+    if (!key || !suffix)
+        return 0;
+    size_t klen = strlen(key);
+    size_t slen = strlen(suffix);
+    return klen >= slen && strcmp(key + (klen - slen), suffix) == 0;
+}
+
 static struct ngx_param_entry *find_entry(const struct ngx_params_impl *impl, const char *name)
 {
+    name = canonicalize_key(name);
     if (!name)
         return NULL;
     for (size_t i = 0; i < impl->count; i++) {
@@ -70,6 +160,7 @@ static struct ngx_param_entry *find_entry(const struct ngx_params_impl *impl, co
 
 static struct ngx_param_entry *get_or_add_entry(struct ngx_params_impl *impl, const char *name)
 {
+    name = canonicalize_key(name);
     if (!name)
         return NULL;
     struct ngx_param_entry *e = find_entry(impl, name);
@@ -319,9 +410,18 @@ static void NVSDK_CONV p_Reset(NVSDK_NGX_Parameter *self)
 {
     struct ngx_params_impl *impl = (struct ngx_params_impl *)self;
     ngx_lock_acquire(&impl->lock);
-    for (size_t i = 0; i < impl->count; i++)
-        free(impl->entries[i].key);
-    impl->count = 0;
+    size_t keep = 0;
+    for (size_t i = 0; i < impl->count; i++) {
+        if (impl->entries[i].kind == NGX_VAL_PTR &&
+            key_ends_with(impl->entries[i].key, "Callback")) {
+            if (keep != i)
+                impl->entries[keep] = impl->entries[i];
+            keep++;
+        } else {
+            free(impl->entries[i].key);
+        }
+    }
+    impl->count = keep;
     ngx_lock_release(&impl->lock);
 }
 
@@ -361,7 +461,9 @@ void ngx_params_destroy(NVSDK_NGX_Parameter *params)
     if (!params)
         return;
     struct ngx_params_impl *impl = (struct ngx_params_impl *)params;
-    p_Reset(params);
+    for (size_t i = 0; i < impl->count; i++)
+        free(impl->entries[i].key);
+    impl->count = 0;
     free(impl->entries);
     ngx_lock_destroy(&impl->lock);
     free(impl);

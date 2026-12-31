@@ -1227,6 +1227,9 @@ void nvk_thunk_metal_blit_and_present_flags(struct nvk_thunk_metal_ctx *ctx,
       id<CAMetalDrawable> drawable = [ctx->layer nextDrawable];
       if (!drawable)
          return;
+      id<MTLTexture> draw_tex = drawable.texture;
+      if (!draw_tex)
+         return;
       id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
       if (!cb)
          return;
@@ -1240,7 +1243,7 @@ void nvk_thunk_metal_blit_and_present_flags(struct nvk_thunk_metal_ctx *ctx,
          src = thunk_metal_get_cached_buf(ctx, cpu_ptr, aligned);
       }
 
-      id<MTLTexture> unpack_dst = fg_dst ? fg_dst : (mfx_active ? ctx->mfx_src_tex : drawable.texture);
+      id<MTLTexture> unpack_dst = fg_dst ? fg_dst : (mfx_active ? ctx->mfx_src_tex : draw_tex);
       bool hud_drawn = false;
 
       if (packed_mode != 0U && src) {
@@ -1266,9 +1269,9 @@ void nvk_thunk_metal_blit_and_present_flags(struct nvk_thunk_metal_ctx *ctx,
                [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                if (!fg_dst && !mfx_active && ctx->hud) {
                   nvk_thunk_hud_encode_in_pass(ctx->hud, (void *)renc,
-                                               (uint32_t)drawable.texture.pixelFormat,
-                                               (uint32_t)drawable.texture.width,
-                                               (uint32_t)drawable.texture.height);
+                                               (uint32_t)draw_tex.pixelFormat,
+                                               (uint32_t)draw_tex.width,
+                                               (uint32_t)draw_tex.height);
                   hud_drawn = true;
                }
                [renc endEncoding];
@@ -1302,12 +1305,12 @@ void nvk_thunk_metal_blit_and_present_flags(struct nvk_thunk_metal_ctx *ctx,
                                              thunk_metal_mac_fg_out_cb, ctx);
          hud_drawn = true;
       } else if (mfx_active && ctx->mfx_scaler) {
-         thunk_metal_mac_fg_out_cb(ctx, (void *)cb, (void *)ctx->mfx_src_tex, (void *)drawable.texture);
+         thunk_metal_mac_fg_out_cb(ctx, (void *)cb, (void *)ctx->mfx_src_tex, (void *)draw_tex);
          hud_drawn = true;
       }
 
       if (!hud_drawn && ctx->hud)
-         nvk_thunk_hud_encode_standalone(ctx->hud, (void *)cb, (void *)drawable.texture);
+         nvk_thunk_hud_encode_standalone(ctx->hud, (void *)cb, (void *)draw_tex);
 
       /* Record 1:1 with each presented CAMetalDrawable. When fg_dst or mfx_active
        * runs, thunk_metal_mac_fg_out_cb records each output present (cb0 and cb1). */
@@ -1315,15 +1318,15 @@ void nvk_thunk_metal_blit_and_present_flags(struct nvk_thunk_metal_ctx *ctx,
          nvk_thunk_hud_record_frame(ctx->hud);
 
       if (gpu_dump) {
-         uint32_t dw = (uint32_t)drawable.texture.width;
-         uint32_t dh = (uint32_t)drawable.texture.height;
-         MTLPixelFormat dump_fmt = drawable.texture.pixelFormat;
+         uint32_t dw = (uint32_t)draw_tex.width;
+         uint32_t dh = (uint32_t)draw_tex.height;
+         MTLPixelFormat dump_fmt = draw_tex.pixelFormat;
          uint32_t bpr = dw * 4U;
          id<MTLBuffer> rb = [ctx->device newBufferWithLength:(NSUInteger)bpr * dh
                                                      options:MTLResourceStorageModeShared];
          if (rb) {
             id<MTLBlitCommandEncoder> benc = [cb blitCommandEncoder];
-            [benc copyFromTexture:drawable.texture
+            [benc copyFromTexture:draw_tex
                       sourceSlice:0
                       sourceLevel:0
                      sourceOrigin:MTLOriginMake(0, 0, 0)

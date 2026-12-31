@@ -394,7 +394,7 @@ static int ensure_connected(void) {
    }
 
    const char *sa = getenv("NV_D3D12_SYNC_ALL");
-   g_st.sync_mode = sa ? atoi(sa) : 2; /* 2=batched single-FIFO + WS1B/WS1C (default), 3=hybrid multi-ring opt-in */
+   g_st.sync_mode = sa ? atoi(sa) : 2; /* 2=batched single-FIFO (default), 3=hybrid multi-ring recording */
    fprintf(stderr, "[d3d12-vm-unix] Connected to nv-vm: direct=%s g_ram=%llu MiB ring=%s sem_pool=%s sync_mode=%d\n",
            g_st.direct_ctrl ? "YES" : "NO",
            (unsigned long long)(g_st.g_ram_size >> 20),

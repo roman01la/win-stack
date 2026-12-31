@@ -59,6 +59,8 @@ static void ngx_log(const char *fmt, ...)
 
 /* ---- Snippet DLL ABI ---- */
 typedef NVSDK_NGX_Result (NVSDK_CONV *pfn_snippet_populate_t)(NVSDK_NGX_Parameter *);
+typedef NVSDK_NGX_Result (NVSDK_CONV *pfn_snippet_d3d_populate_dev_t)(void *, NVSDK_NGX_Parameter *);
+typedef NVSDK_NGX_Result (NVSDK_CONV *pfn_snippet_vk_populate_dev_t)(void *, void *, void *, void *, void *, NVSDK_NGX_Parameter *);
 typedef NVSDK_NGX_Result (NVSDK_CONV *pfn_snippet_d3d12_init_ext_t)(
     unsigned long long, const wchar_t *, void *, NVSDK_NGX_Version, const NVSDK_NGX_Parameter *);
 typedef NVSDK_NGX_Result (NVSDK_CONV *pfn_snippet_d3d11_init_ext_t)(
@@ -67,7 +69,10 @@ typedef NVSDK_NGX_Result (NVSDK_CONV *pfn_snippet_vk_init_ext_t)(
     unsigned long long, const wchar_t *, void *, void *, void *, NVSDK_NGX_Version, const NVSDK_NGX_Parameter *);
 typedef NVSDK_NGX_Result (NVSDK_CONV *pfn_snippet_vk_init_ext2_t)(
     unsigned long long, const wchar_t *, void *, void *, void *, void *, void *, NVSDK_NGX_Version, const NVSDK_NGX_Parameter *);
-typedef NVSDK_NGX_Result (NVSDK_CONV *pfn_snippet_get_req_t)(NVSDK_NGX_FeatureRequirement *);
+typedef NVSDK_NGX_Result (NVSDK_CONV *pfn_snippet_d3d_get_req_t)(
+    void *, const NVSDK_NGX_FeatureDiscoveryInfo *, NVSDK_NGX_FeatureRequirement *);
+typedef NVSDK_NGX_Result (NVSDK_CONV *pfn_snippet_vk_get_req_t)(
+    void *, void *, const NVSDK_NGX_FeatureDiscoveryInfo *, NVSDK_NGX_FeatureRequirement *);
 typedef NVSDK_NGX_Result (NVSDK_CONV *pfn_snippet_get_scratch_t)(NVSDK_NGX_Feature, const NVSDK_NGX_Parameter *, size_t *);
 typedef NVSDK_NGX_Result (NVSDK_CONV *pfn_snippet_d3d12_create_t)(void *, NVSDK_NGX_Feature, NVSDK_NGX_Parameter *, NVSDK_NGX_Handle **);
 typedef NVSDK_NGX_Result (NVSDK_CONV *pfn_snippet_d3d12_eval_t)(void *, const NVSDK_NGX_Handle *, const NVSDK_NGX_Parameter *, void *);
@@ -324,6 +329,34 @@ static NVSDK_NGX_Result ensure_d3d12_snippet(struct ngx_snippet *s);
 static NVSDK_NGX_Result ensure_d3d11_snippet(struct ngx_snippet *s);
 static NVSDK_NGX_Result ensure_vk_snippet(struct ngx_snippet *s);
 
+static volatile LONG g_eval_log_d3d12[32];
+static volatile LONG g_eval_log_d3d11[32];
+static volatile LONG g_eval_log_vk[32];
+
+static void log_eval_result(const char *api_name, volatile LONG *counters,
+                            NVSDK_NGX_Feature feat, NVSDK_NGX_Result r)
+{
+    unsigned int idx = (unsigned int)feat;
+    LONG n = (idx < 32U) ? InterlockedIncrement(&counters[idx]) : 999;
+    if (n <= 5 || NVSDK_NGX_FAILED(r)) {
+        ngx_log("%s_EvaluateFeature(feat=%d #%ld) -> 0x%x", api_name, feat, (long)n, r);
+    }
+}
+
+static void ensure_avail_default(NVSDK_NGX_Parameter *params, const char *avail_key,
+                                 NVSDK_NGX_Result ir)
+{
+    if (!params || !avail_key)
+        return;
+    int avail_val = 0;
+    NVSDK_NGX_Result gr = params->lpVtbl->GetI(params, avail_key, &avail_val);
+    ngx_log("cap %s get=0x%x val=%d (init=0x%x)", avail_key, gr, avail_val, ir);
+    if (NVSDK_NGX_FAILED(gr) && NVSDK_NGX_SUCCEED(ir)) {
+        params->lpVtbl->SetI(params, avail_key, 1);
+        ngx_log("cap %s defaulted to 1", avail_key);
+    }
+}
+
 static void populate_base_caps(NVSDK_NGX_Parameter *params)
 {
     if (!params) return;
@@ -334,9 +367,15 @@ static void populate_base_caps(NVSDK_NGX_Parameter *params)
     params->lpVtbl->SetI(params, "SuperSamplingDenoising.NeedsUpdatedDriver", 0);
     params->lpVtbl->SetI(params, "SuperSamplingDenoising.MinDriverVersionMajor", 535);
     params->lpVtbl->SetI(params, "SuperSamplingDenoising.MinDriverVersionMinor", 0);
+    params->lpVtbl->SetI(params, "SuperSamplingDenoising.FeatureInitResult", 1);
     params->lpVtbl->SetI(params, "FrameGeneration.NeedsUpdatedDriver", 0);
     params->lpVtbl->SetI(params, "FrameGeneration.MinDriverVersionMajor", 526);
     params->lpVtbl->SetI(params, "FrameGeneration.MinDriverVersionMinor", 0);
+    params->lpVtbl->SetI(params, "FrameGeneration.FeatureInitResult", 1);
+    params->lpVtbl->SetI(params, "FrameInterpolation.NeedsUpdatedDriver", 0);
+    params->lpVtbl->SetI(params, "FrameInterpolation.MinDriverVersionMajor", 526);
+    params->lpVtbl->SetI(params, "FrameInterpolation.MinDriverVersionMinor", 0);
+    params->lpVtbl->SetI(params, "FrameInterpolation.FeatureInitResult", 1);
 
     for (int i = 0; i < MAX_SNIPPETS; i++) {
         struct ngx_snippet *s = &g_snippets[i];
@@ -350,30 +389,60 @@ static void populate_base_caps(NVSDK_NGX_Parameter *params)
         else if (g_d3d11_inited && !s->d3d11_inited)
             ir = ensure_d3d11_snippet(s);
 
-        pfn_snippet_populate_t pop = (pfn_snippet_populate_t)GetProcAddress(
-            m, g_d3d12_inited ? "NVSDK_NGX_D3D12_PopulateParameters_Impl" :
-               g_vk_inited    ? "NVSDK_NGX_VULKAN_PopulateParameters_Impl" :
-                                "NVSDK_NGX_D3D11_PopulateParameters_Impl");
-        if (pop) {
-            NVSDK_NGX_Result r = pop(params);
-            ngx_log("PopulateParameters_Impl(%ls) -> 0x%x", s->dll_name, r);
+        int dev_pop_ok = 0;
+        if (g_d3d12_inited && g_d3d12_device) {
+            pfn_snippet_d3d_populate_dev_t pop_dev =
+                (pfn_snippet_d3d_populate_dev_t)GetProcAddress(
+                    m, "NVSDK_NGX_D3D12_PopulateDeviceParameters_Impl");
+            if (pop_dev) {
+                NVSDK_NGX_Result r = pop_dev(g_d3d12_device, params);
+                ngx_log("D3D12_PopulateDeviceParameters_Impl(%ls) -> 0x%x", s->dll_name, r);
+                if (NVSDK_NGX_SUCCEED(r))
+                    dev_pop_ok = 1;
+            }
+        } else if (g_vk_inited && g_vk_dev) {
+            pfn_snippet_vk_populate_dev_t pop_dev =
+                (pfn_snippet_vk_populate_dev_t)GetProcAddress(
+                    m, "NVSDK_NGX_VULKAN_PopulateDeviceParameters_Impl");
+            if (pop_dev) {
+                NVSDK_NGX_Result r = pop_dev(g_vk_inst, g_vk_phys, g_vk_dev,
+                                             g_vk_gipa, g_vk_gdpa, params);
+                ngx_log("VULKAN_PopulateDeviceParameters_Impl(%ls) -> 0x%x", s->dll_name, r);
+                if (NVSDK_NGX_SUCCEED(r))
+                    dev_pop_ok = 1;
+            }
+        } else if (g_d3d11_inited && g_d3d11_device) {
+            pfn_snippet_d3d_populate_dev_t pop_dev =
+                (pfn_snippet_d3d_populate_dev_t)GetProcAddress(
+                    m, "NVSDK_NGX_D3D11_PopulateDeviceParameters_Impl");
+            if (pop_dev) {
+                NVSDK_NGX_Result r = pop_dev(g_d3d11_device, params);
+                ngx_log("D3D11_PopulateDeviceParameters_Impl(%ls) -> 0x%x", s->dll_name, r);
+                if (NVSDK_NGX_SUCCEED(r))
+                    dev_pop_ok = 1;
+            }
         }
 
-        const char *avail_key = NULL;
-        if (s->feature == NVSDK_NGX_Feature_SuperSampling)
-            avail_key = "SuperSampling.Available";
-        else if (s->feature == NVSDK_NGX_Feature_RayReconstruction)
-            avail_key = "SuperSamplingDenoising.Available";
-        else if (s->feature == NVSDK_NGX_Feature_FrameGeneration)
-            avail_key = "FrameGeneration.Available";
-        if (avail_key) {
-            int avail_val = 0;
-            NVSDK_NGX_Result gr = params->lpVtbl->GetI(params, avail_key, &avail_val);
-            ngx_log("cap %s get=0x%x val=%d (init=0x%x)", avail_key, gr, avail_val, ir);
-            if (NVSDK_NGX_FAILED(gr) && NVSDK_NGX_SUCCEED(ir)) {
-                params->lpVtbl->SetI(params, avail_key, 1);
-                ngx_log("cap %s defaulted to 1", avail_key);
+        if (!dev_pop_ok) {
+            pfn_snippet_populate_t pop = (pfn_snippet_populate_t)GetProcAddress(
+                m, g_d3d12_inited ? "NVSDK_NGX_D3D12_PopulateParameters_Impl" :
+                   g_vk_inited    ? "NVSDK_NGX_VULKAN_PopulateParameters_Impl" :
+                                    "NVSDK_NGX_D3D11_PopulateParameters_Impl");
+            if (pop) {
+                NVSDK_NGX_Result r = pop(params);
+                ngx_log("PopulateParameters_Impl(%ls) -> 0x%x", s->dll_name, r);
             }
+        }
+
+        if (s->feature == NVSDK_NGX_Feature_SuperSampling) {
+            ensure_avail_default(params, "SuperSampling.Available", ir);
+        } else if (s->feature == NVSDK_NGX_Feature_RayReconstruction) {
+            ensure_avail_default(params, "SuperSamplingDenoising.Available", ir);
+        } else if (s->feature == NVSDK_NGX_Feature_FrameGeneration) {
+            ensure_avail_default(params, "FrameGeneration.Available", ir);
+            ensure_avail_default(params, "FrameInterpolation.Available", ir);
+        } else if (s->feature == NVSDK_NGX_Feature_DeepDVC) {
+            ensure_avail_default(params, "DeepDVC.Available", ir);
         }
     }
 }
@@ -437,6 +506,9 @@ static NVSDK_NGX_Result ensure_vk_snippet(struct ngx_snippet *s)
 }
 
 static NVSDK_NGX_Result query_feature_req(
+    int api,
+    void *arg0,
+    void *arg1,
     const NVSDK_NGX_FeatureDiscoveryInfo *info,
     NVSDK_NGX_FeatureRequirement *out_req,
     const char *export_name)
@@ -459,14 +531,19 @@ static NVSDK_NGX_Result query_feature_req(
         LeaveCriticalSection(&g_state_lock);
         return NVSDK_NGX_Result_FAIL_FeatureNotFound;
     }
-    pfn_snippet_get_req_t fn = (pfn_snippet_get_req_t)GetProcAddress(m, export_name);
-    if (!fn) {
+    FARPROC raw_fn = GetProcAddress(m, export_name);
+    if (!raw_fn) {
         /* Older snippets (e.g. DLSS 2.1.x) do not export GetFeatureRequirements */
         out_req->FeatureSupported = NVSDK_NGX_FeatureSupportResult_Supported;
         LeaveCriticalSection(&g_state_lock);
         return NVSDK_NGX_Result_Success;
     }
-    NVSDK_NGX_Result r = fn(out_req);
+    NVSDK_NGX_Result r;
+    if (api == 3) {
+        r = ((pfn_snippet_vk_get_req_t)raw_fn)(arg0, arg1, info, out_req);
+    } else {
+        r = ((pfn_snippet_d3d_get_req_t)raw_fn)(arg0, info, out_req);
+    }
     if (info->FeatureID == NVSDK_NGX_Feature_FrameGeneration &&
         out_req->FeatureSupported == NVSDK_NGX_FeatureSupportResult_Supported) {
         InterlockedExchange(&g_ngx_fg_supported, 1);
@@ -516,8 +593,18 @@ NVSDK_API NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_UpdateFeature(
 NVSDK_API NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_AllocateParameters(NVSDK_NGX_Parameter **OutParameters)
 {
     if (!OutParameters) return NVSDK_NGX_Result_FAIL_InvalidParameter;
-    *OutParameters = ngx_params_create();
-    return *OutParameters ? NVSDK_NGX_Result_Success : NVSDK_NGX_Result_FAIL_PlatformError;
+    NVSDK_NGX_Parameter *p = ngx_params_create();
+    if (!p) {
+        *OutParameters = NULL;
+        return NVSDK_NGX_Result_FAIL_PlatformError;
+    }
+    ngx_ensure_lock();
+    EnterCriticalSection(&g_state_lock);
+    if (g_d3d12_inited || g_d3d11_inited || g_vk_inited)
+        populate_base_caps(p);
+    LeaveCriticalSection(&g_state_lock);
+    *OutParameters = p;
+    return NVSDK_NGX_Result_Success;
 }
 
 NVSDK_API NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_DestroyParameters(NVSDK_NGX_Parameter *InParameters)
@@ -532,6 +619,8 @@ NVSDK_API NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_GetParameters(NVSDK_NGX_Pa
     ngx_ensure_lock();
     EnterCriticalSection(&g_state_lock);
     if (!g_d3d12_params) g_d3d12_params = ngx_params_create();
+    if (g_d3d12_params && g_d3d12_inited)
+        populate_base_caps(g_d3d12_params);
     *OutParameters = g_d3d12_params;
     LeaveCriticalSection(&g_state_lock);
     return *OutParameters ? NVSDK_NGX_Result_Success : NVSDK_NGX_Result_FAIL_PlatformError;
@@ -554,8 +643,8 @@ NVSDK_API NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_GetFeatureRequirements(
     void *Adapter, const NVSDK_NGX_FeatureDiscoveryInfo *FeatureDiscoveryInfo,
     NVSDK_NGX_FeatureRequirement *OutSupported)
 {
-    (void)Adapter;
-    return query_feature_req(FeatureDiscoveryInfo, OutSupported, "NVSDK_NGX_D3D12_GetFeatureRequirements");
+    return query_feature_req(2, Adapter, NULL, FeatureDiscoveryInfo, OutSupported,
+                             "NVSDK_NGX_D3D12_GetFeatureRequirements");
 }
 
 NVSDK_API NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_Init_Ext(
@@ -623,6 +712,7 @@ NVSDK_API NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_GetScratchBufferSize(
         (pfn_snippet_get_scratch_t)GetProcAddress(s->mod, "NVSDK_NGX_D3D12_GetScratchBufferSize");
     NVSDK_NGX_Result r = fn ? fn(InFeatureId, InParameters, OutSizeInBytes) : NVSDK_NGX_Result_Success;
     if (!fn) *OutSizeInBytes = 0;
+    ngx_log("D3D12_GetScratchBufferSize(feat=%d) -> 0x%x sz=%zu", InFeatureId, r, *OutSizeInBytes);
     LeaveCriticalSection(&g_state_lock);
     return r;
 }
@@ -664,12 +754,15 @@ NVSDK_API NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_EvaluateFeature(
         return NVSDK_NGX_Result_FAIL_FeatureNotFound;
     }
     const struct ngx_snippet *sn = slot->snippet;
+    NVSDK_NGX_Feature feat = sn->feature;
     pfn_snippet_d3d12_eval_t fn =
         (pfn_snippet_d3d12_eval_t)GetProcAddress(sn->mod, "NVSDK_NGX_D3D12_EvaluateFeature");
     LeaveCriticalSection(&g_state_lock);
     if (!fn) return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
     note_eval_telemetry(sn);
-    return fn(InCmdList, InFeatureHandle, InParameters, InCallback);
+    NVSDK_NGX_Result r = fn(InCmdList, InFeatureHandle, InParameters, InCallback);
+    log_eval_result("D3D12", g_eval_log_d3d12, feat, r);
+    return r;
 }
 
 NVSDK_API NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_ReleaseFeature(NVSDK_NGX_Handle *InHandle)
@@ -682,9 +775,11 @@ NVSDK_API NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_ReleaseFeature(NVSDK_NGX_H
         LeaveCriticalSection(&g_state_lock);
         return NVSDK_NGX_Result_FAIL_FeatureNotFound;
     }
+    NVSDK_NGX_Feature feat = slot->snippet->feature;
     pfn_snippet_release_t fn =
         (pfn_snippet_release_t)GetProcAddress(slot->snippet->mod, "NVSDK_NGX_D3D12_ReleaseFeature");
     NVSDK_NGX_Result r = fn ? fn(InHandle) : NVSDK_NGX_Result_Success;
+    ngx_log("D3D12_ReleaseFeature(feat=%d) -> 0x%x", feat, r);
     unregister_handle(InHandle);
     LeaveCriticalSection(&g_state_lock);
     return r;
@@ -736,6 +831,8 @@ NVSDK_API NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D11_GetParameters(NVSDK_NGX_Pa
     ngx_ensure_lock();
     EnterCriticalSection(&g_state_lock);
     if (!g_d3d11_params) g_d3d11_params = ngx_params_create();
+    if (g_d3d11_params && g_d3d11_inited)
+        populate_base_caps(g_d3d11_params);
     *OutParameters = g_d3d11_params;
     LeaveCriticalSection(&g_state_lock);
     return *OutParameters ? NVSDK_NGX_Result_Success : NVSDK_NGX_Result_FAIL_PlatformError;
@@ -750,8 +847,8 @@ NVSDK_API NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D11_GetFeatureRequirements(
     void *Adapter, const NVSDK_NGX_FeatureDiscoveryInfo *FeatureDiscoveryInfo,
     NVSDK_NGX_FeatureRequirement *OutSupported)
 {
-    (void)Adapter;
-    return query_feature_req(FeatureDiscoveryInfo, OutSupported, "NVSDK_NGX_D3D11_GetFeatureRequirements");
+    return query_feature_req(1, Adapter, NULL, FeatureDiscoveryInfo, OutSupported,
+                             "NVSDK_NGX_D3D11_GetFeatureRequirements");
 }
 
 NVSDK_API NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D11_Init_Ext(
@@ -857,12 +954,15 @@ NVSDK_API NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D11_EvaluateFeature(
         return NVSDK_NGX_Result_FAIL_FeatureNotFound;
     }
     const struct ngx_snippet *sn = slot->snippet;
+    NVSDK_NGX_Feature feat = sn->feature;
     pfn_snippet_d3d11_eval_t fn =
         (pfn_snippet_d3d11_eval_t)GetProcAddress(sn->mod, "NVSDK_NGX_D3D11_EvaluateFeature");
     LeaveCriticalSection(&g_state_lock);
     if (!fn) return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
     note_eval_telemetry(sn);
-    return fn(InDevCtx, InFeatureHandle, InParameters, InCallback);
+    NVSDK_NGX_Result r = fn(InDevCtx, InFeatureHandle, InParameters, InCallback);
+    log_eval_result("D3D11", g_eval_log_d3d11, feat, r);
+    return r;
 }
 
 NVSDK_API NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D11_ReleaseFeature(NVSDK_NGX_Handle *InHandle)
@@ -929,6 +1029,8 @@ NVSDK_API NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_GetParameters(NVSDK_NGX_P
     ngx_ensure_lock();
     EnterCriticalSection(&g_state_lock);
     if (!g_vk_params) g_vk_params = ngx_params_create();
+    if (g_vk_params && g_vk_inited)
+        populate_base_caps(g_vk_params);
     *OutParameters = g_vk_params;
     LeaveCriticalSection(&g_state_lock);
     return *OutParameters ? NVSDK_NGX_Result_Success : NVSDK_NGX_Result_FAIL_PlatformError;
@@ -944,8 +1046,8 @@ NVSDK_API NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_GetFeatureRequirements(
     const NVSDK_NGX_FeatureDiscoveryInfo *FeatureDiscoveryInfo,
     NVSDK_NGX_FeatureRequirement *OutSupported)
 {
-    (void)Instance; (void)PhysicalDevice;
-    return query_feature_req(FeatureDiscoveryInfo, OutSupported, "NVSDK_NGX_VULKAN_GetFeatureRequirements");
+    return query_feature_req(3, Instance, PhysicalDevice, FeatureDiscoveryInfo, OutSupported,
+                             "NVSDK_NGX_VULKAN_GetFeatureRequirements");
 }
 
 static NVSDK_NGX_Result vk_get_ext_req(
@@ -1161,12 +1263,15 @@ NVSDK_API NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_EvaluateFeature(
         return NVSDK_NGX_Result_FAIL_FeatureNotFound;
     }
     const struct ngx_snippet *sn = slot->snippet;
+    NVSDK_NGX_Feature feat = sn->feature;
     pfn_snippet_vk_eval_t fn =
         (pfn_snippet_vk_eval_t)GetProcAddress(sn->mod, "NVSDK_NGX_VULKAN_EvaluateFeature");
     LeaveCriticalSection(&g_state_lock);
     if (!fn) return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
     note_eval_telemetry(sn);
-    return fn(InCmdBuffer, InFeatureHandle, InParameters, InCallback);
+    NVSDK_NGX_Result r = fn(InCmdBuffer, InFeatureHandle, InParameters, InCallback);
+    log_eval_result("VULKAN", g_eval_log_vk, feat, r);
+    return r;
 }
 
 NVSDK_API NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_ReleaseFeature(NVSDK_NGX_Handle *InHandle)

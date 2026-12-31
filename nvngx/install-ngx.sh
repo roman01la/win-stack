@@ -11,7 +11,7 @@ if pgrep -x nv-vm >/dev/null 2>&1 || pgrep -f 'wineserver|Stalker2|MetroExodus|C
     exit 1
 fi
 
-for f in nvngx.dll _nvngx.dll; do
+for f in nvngx.dll _nvngx.dll ngx_root.cer; do
     if [[ ! -f "$HERE/build/$f" ]]; then
         echo "ERROR: Missing $HERE/build/$f — run 'make' first." >&2
         exit 1
@@ -21,9 +21,17 @@ done
 mkdir -p "$DLL_DEST"
 cp "$HERE/build/nvngx.dll" "$DLL_DEST/nvngx.dll"
 cp "$HERE/build/_nvngx.dll" "$DLL_DEST/_nvngx.dll"
-echo "Installed nvngx.dll and _nvngx.dll -> $DLL_DEST"
+cp "$HERE/build/ngx_root.cer" "$DLL_DEST/ngx_root.cer"
+echo "Installed nvngx.dll, _nvngx.dll, and ngx_root.cer -> $DLL_DEST"
 echo ""
-echo "Next, set the NGXCore FullPath registry key inside your Wine prefix (once Wine is idle):"
+echo "Next, set the NGXCore registry keys inside your Wine prefix (once Wine is idle;"
+echo "sikarugir-rtx5070 and nvgpu wine now sync C:\\ProgramData\\NVIDIA\\NGX DLLs and these keys automatically):"
 echo "  WINEPREFIX=\"\$HOME/Applications/Sikarugir/Steam.app/Contents/SharedSupport/prefix\" \\"
 echo "    \"\$HOME/Applications/Sikarugir/Steam.app/Contents/SharedSupport/wine/bin/wine\" reg add \\"
-echo "    'HKLM\\Software\\NVIDIA Corporation\\Global\\NGXCore' /v FullPath /t REG_SZ /d 'C:\\windows\\system32' /f"
+echo "    'HKLM\\Software\\NVIDIA Corporation\\Global\\NGXCore' /v FullPath /t REG_SZ /d 'C:\\ProgramData\\NVIDIA\\NGX' /f"
+echo "  WINEPREFIX=\"\$HOME/Applications/Sikarugir/Steam.app/Contents/SharedSupport/prefix\" \\"
+echo "    \"\$HOME/Applications/Sikarugir/Steam.app/Contents/SharedSupport/wine/bin/wine\" reg add \\"
+echo "    'HKLM\\System\\CurrentControlSet\\Services\\nvlddmkm\\NGXCore' /v NGXPath /t REG_SZ /d 'C:\\ProgramData\\NVIDIA\\NGX' /f"
+echo "  WINEPREFIX=\"\$HOME/Applications/Sikarugir/Steam.app/Contents/SharedSupport/prefix\" \\"
+echo "    \"\$HOME/Applications/Sikarugir/Steam.app/Contents/SharedSupport/wine/bin/wine\" reg add \\"
+echo "    'HKLM\\System\\CurrentControlSet\\Services\\nvlddmkm\\Parameters\\NGXCore' /v NGXPath /t REG_SZ /d 'C:\\ProgramData\\NVIDIA\\NGX' /f"

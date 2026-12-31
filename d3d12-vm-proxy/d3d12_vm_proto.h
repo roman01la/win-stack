@@ -208,6 +208,8 @@ struct d3d12_w_ring_barrier {
 #define D3D12_OP_CL_RS_DEPTH_BIAS     0xD3120141U
 #define D3D12_OP_CL_IA_STRIP_CUT      0xD3120142U
 #define D3D12_OP_CL_LAUNCH_CUBIN      0xD3120143U
+#define D3D12_OP_CL_SET_GFX_ROOT_BATCH  0xD3120144U
+#define D3D12_OP_CL_SET_COMP_ROOT_BATCH 0xD3120145U
 
 /* ---- Wine Unix-callout function numbers (d3d12core.dll -> d3d12core.so) ---- */
 #define D3D12_UOP_INIT                0U
@@ -618,6 +620,13 @@ struct d3d12_w_cl_copy_tex {
    uint32_t box_left, box_top, box_front, box_right, box_bottom, box_back;
 };
 struct d3d12_w_cl_root_u64 { uint64_t cl; uint32_t root_idx, _pad; uint64_t val; };
+#define D3D12_ROOT_BATCH_MAX   16U
+#define D3D12_ROOT_KIND_CBV    0U
+#define D3D12_ROOT_KIND_TABLE  1U
+#define D3D12_ROOT_KIND_SRV    2U
+#define D3D12_ROOT_KIND_UAV    3U
+struct d3d12_w_root_batch_item { uint32_t root_idx; uint16_t kind, _pad; uint64_t val; };
+struct d3d12_w_cl_root_batch_hdr { uint64_t cl; uint32_t count, _pad; };
 struct d3d12_w_cl_root_32c { uint64_t cl; uint32_t root_idx, src_data, dst_off, _pad; };
 struct d3d12_w_cl_root_32cs { uint64_t cl; uint32_t root_idx, num_vals, dst_off, _pad; /* num_vals x uint32 */ };
 struct d3d12_w_cl_set_heaps { uint64_t cl; uint32_t count, _pad; uint64_t heaps[2]; };

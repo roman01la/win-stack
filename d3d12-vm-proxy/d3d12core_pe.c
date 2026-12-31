@@ -401,8 +401,12 @@ static void vm_ring_write_wait(uint32_t slot, uint32_t op, const void *data, uin
    ctrl_tape_flush();
    if (g_sync_mode == 3 && slot < D3D12_CTRL_RING_SLOT)
       InterlockedOr(&g_unawaited_cmd_slots, (LONG)(1U << slot));
+   else if (g_sync_mode == 3 && slot == D3D12_CTRL_RING_SLOT && (wait_mask & 0x7FFFU) != 0U)
+      InterlockedAnd(&g_unawaited_cmd_slots, ~(LONG)(wait_mask & 0x7FFFU));
    struct d3d12_uop_ring_write_args a = { slot, op, (uint64_t)(uintptr_t)data, len, 0, wait_mask, 0 };
    g_unix_disp(g_unix_handle, D3D12_UOP_RING_WRITE, &a);
+   if (g_sync_mode == 3 && slot < D3D12_CTRL_RING_SLOT)
+      InterlockedOr(&g_unawaited_cmd_slots, (LONG)(1U << slot));
 }
 
 static void vm_ring_write_no_gen(uint32_t slot, uint32_t op, const void *data, uint32_t len) {
@@ -433,6 +437,7 @@ static void vm_ring_batch_wait(uint32_t slot, const uint8_t *buf, uint32_t len, 
       if (wait_mask & (1U << D3D12_CTRL_RING_SLOT)) ctrl_tape_flush();
       InterlockedOr(&g_unawaited_cmd_slots, (LONG)(1U << slot));
       vm_ring_batch_raw(slot, buf, len, last_off, wait_mask);
+      InterlockedOr(&g_unawaited_cmd_slots, (LONG)(1U << slot));
       return;
    }
    ctrl_tape_flush();
@@ -591,9 +596,18 @@ struct IDXGIVkSwapChainFactory { const IDXGIVkSwapChainFactoryVtbl *lpVtbl; };
 /* ============================================================================
  * Proxy COM Object Types
  * ============================================================================ */
-#define CBUF_POOL_SLABS  2
-#define CBUF_POOL_BLOCKS 1024U   /* 64 MiB per slab @ 64 KiB/block */
-#define CBUF_POOL_WORDS  (CBUF_POOL_BLOCKS / 64U)
+#define CBUF_POOL_SLABS    6
+#define CBUF_POOL_BLOCKS   1024U   /* 64 MiB per slab @ 64 KiB/block */
+#define CBUF_POOL_WORDS    (CBUF_POOL_BLOCKS / 64U)
+#define BUF_POOL_QUAR_CAP  1024U
+
+struct buf_pool_quar {
+   uint64_t release_epoch;
+   uint64_t release_ms;
+   int8_t   slab;
+   uint16_t blk;
+   uint16_t nblks;
+};
 
 struct px_swapchain;
 struct px_heap;
@@ -624,6 +638,11 @@ struct px_device {
    uint64_t              cbuf_bmap[CBUF_POOL_SLABS][CBUF_POOL_WORDS];
    uint64_t              cbuf_ever_used[CBUF_POOL_SLABS][CBUF_POOL_WORDS];
    uint32_t              cbuf_rover;
+   volatile LONG64       pool_present_epoch;
+   struct buf_pool_quar  pool_quar[BUF_POOL_QUAR_CAP];
+   uint32_t              pool_quar_head;
+   uint32_t              pool_quar_tail;
+   uint32_t              pool_quar_cnt;
    SRWLOCK               ll_lock;
    BOOL                  ll_mode;
    BOOL                  ll_boost;
@@ -1221,6 +1240,8 @@ static HRESULT STDMETHODCALLTYPE res_QI(ID3D12Resource2 *This, REFIID riid, void
    *ppv = NULL; return E_NOINTERFACE;
 }
 static ULONG STDMETHODCALLTYPE res_AddRef(ID3D12Resource2 *This) { return (ULONG)InterlockedIncrement(&((struct px_resource *)This)->ref); }
+static void pool_quar_drain_locked(struct px_device *pd, bool force_all);
+
 static ULONG STDMETHODCALLTYPE res_Release(ID3D12Resource2 *This) {
    struct px_resource *o = (struct px_resource *)This;
    ULONG r = (ULONG)InterlockedDecrement(&o->ref);
@@ -1233,11 +1254,18 @@ static ULONG STDMETHODCALLTYPE res_Release(ID3D12Resource2 *This) {
          if (o->pool_slab >= 0 && o->pool_slab < CBUF_POOL_SLABS && o->dev) {
             struct px_device *pd = o->dev;
             AcquireSRWLockExclusive(&pd->cbuf_lock);
-            for (uint32_t k = 0; k < o->pool_nblks; k++) {
-               uint32_t bi = (uint32_t)o->pool_blk + k;
-               if (bi < CBUF_POOL_BLOCKS)
-                  pd->cbuf_bmap[o->pool_slab][bi >> 6] &= ~(1ULL << (bi & 63U));
+            pool_quar_drain_locked(pd, false);
+            if (pd->pool_quar_cnt < BUF_POOL_QUAR_CAP) {
+               struct buf_pool_quar *q = &pd->pool_quar[pd->pool_quar_tail];
+               q->release_epoch = (uint64_t)InterlockedCompareExchange64(&pd->pool_present_epoch, 0, 0);
+               q->release_ms = GetTickCount64();
+               q->slab = o->pool_slab;
+               q->blk = o->pool_blk;
+               q->nblks = o->pool_nblks;
+               pd->pool_quar_tail = (pd->pool_quar_tail + 1U) % BUF_POOL_QUAR_CAP;
+               pd->pool_quar_cnt++;
             }
+            /* Quarantine full: keep block marked busy rather than risking premature reuse. */
             ReleaseSRWLockExclusive(&pd->cbuf_lock);
          }
       }
@@ -2170,7 +2198,10 @@ static HRESULT STDMETHODCALLTYPE sc_Present(IDXGIVkSwapChain1 *This, UINT sync_i
    }
    sc->present_count++;
    sc->cur_idx = (sc->cur_idx + 1U) % sc->buffer_count;
-   if (sc->queue && sc->queue->dev) ll_on_present_complete(sc->queue->dev, sc->present_count);
+   if (sc->queue && sc->queue->dev) {
+      InterlockedIncrement64(&sc->queue->dev->pool_present_epoch);
+      ll_on_present_complete(sc->queue->dev, sc->present_count);
+   }
    if (sc->latency_ev) ReleaseSemaphore(sc->latency_ev, 1, NULL);
    return S_OK;
 }

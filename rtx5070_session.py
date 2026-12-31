@@ -1,6 +1,7 @@
 """Supervise one Wine session over nvidia-linux-d3d12 (nv-vm). Only the launcher that booted nv-vm may stop it."""
 import contextlib
 import fcntl
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -165,6 +166,106 @@ def renderer_overrides(root, mode):
     return ";".join(",".join(names) + "=" + order for order, names in groups.items())
 
 
+def _resolve_wineprefix(wine_bin, env):
+    wp = env.get("WINEPREFIX")
+    if wp:
+        return Path(wp)
+    # Sikarugir layout: .../Contents/SharedSupport/wine/bin/wine
+    try:
+        cand = Path(wine_bin).resolve().parents[2] / "prefix"
+        if cand.is_dir():
+            return cand
+    except (IndexError, OSError):
+        pass
+    return None
+
+
+def _ngx_reg_ok(system_reg, cert_thumb=""):
+    try:
+        text = system_reg.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    checks = [
+        (r"\[Software\\\\NVIDIA Corporation\\\\Global\\\\NGXCore\]", r'"FullPath"="C:\\\\ProgramData\\\\NVIDIA\\\\NGX"'),
+        (r"\[System\\\\(?:CurrentControlSet|ControlSet001)\\\\Services\\\\nvlddmkm\\\\NGXCore\]", r'"NGXPath"="C:\\\\ProgramData\\\\NVIDIA\\\\NGX"'),
+        (r"\[System\\\\(?:CurrentControlSet|ControlSet001)\\\\Services\\\\nvlddmkm\\\\Parameters\\\\NGXCore\]", r'"NGXPath"="C:\\\\ProgramData\\\\NVIDIA\\\\NGX"'),
+    ]
+    for sec_pat, val_pat in checks:
+        m = re.search(sec_pat + r"[^\[]*?" + val_pat, text, flags=re.IGNORECASE)
+        if not m:
+            return False
+    if cert_thumb:
+        if not re.search(rf"\[Software\\\\Microsoft\\\\SystemCertificates\\\\Root\\\\Certificates\\\\{cert_thumb}\]", text, flags=re.IGNORECASE):
+            return False
+    return True
+
+
+def ensure_ngx_setup(wine_bin, prefix, dll_root, env):
+    if not prefix or not prefix.is_dir():
+        return
+    for sub in ("drive_c/windows/system32", "drive_c/windows/syswow64"):
+        for fn in ("_nvngx.dll", "nvngx.dll"):
+            stale = prefix / sub / fn
+            if stale.is_file() or stale.is_symlink():
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
+    ngx_dir = prefix / "drive_c/ProgramData/NVIDIA/NGX"
+    cert_thumb = ""
+    cert_blob_hex = ""
+    if dll_root:
+        ngx_dir.mkdir(parents=True, exist_ok=True)
+        for fn in ("_nvngx.dll", "nvngx.dll"):
+            src = Path(dll_root) / "x86_64-windows" / fn
+            if not src.is_file():
+                continue
+            dst = ngx_dir / fn
+            src_data = None
+            need_copy = False
+            try:
+                if dst.is_symlink() or not dst.is_file() or dst.stat().st_size != src.stat().st_size:
+                    need_copy = True
+                else:
+                    src_data = src.read_bytes()
+                    if dst.read_bytes() != src_data:
+                        need_copy = True
+            except OSError:
+                need_copy = True
+            if need_copy:
+                if src_data is None:
+                    src_data = src.read_bytes()
+                tmp = ngx_dir / f".{fn}.tmp.{os.getpid()}"
+                tmp.write_bytes(src_data)
+                os.replace(tmp, dst)
+        cer_path = Path(dll_root) / "x86_64-windows/ngx_root.cer"
+        if cer_path.is_file():
+            cer_bytes = cer_path.read_bytes()
+            sha1 = hashlib.sha1(cer_bytes).digest()
+            cert_thumb = sha1.hex().upper()
+            cert_blob_hex = (struct.pack("<III", 3, 1, 20) + sha1 + struct.pack("<III", 32, 1, len(cer_bytes)) + cer_bytes).hex()
+    if _ngx_reg_ok(prefix / "system.reg", cert_thumb):
+        return
+    reg_env = dict(env)
+    reg_env["WINEPREFIX"] = str(prefix)
+    for key, name in (
+        (r"HKLM\Software\NVIDIA Corporation\Global\NGXCore", "FullPath"),
+        (r"HKLM\System\CurrentControlSet\Services\nvlddmkm\NGXCore", "NGXPath"),
+        (r"HKLM\System\CurrentControlSet\Services\nvlddmkm\Parameters\NGXCore", "NGXPath"),
+    ):
+        subprocess.run(
+            [str(wine_bin), "reg", "add", key, "/v", name, "/t", "REG_SZ", "/d", r"C:\ProgramData\NVIDIA\NGX", "/f"],
+            env=reg_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=20, check=False,
+        )
+    if cert_thumb and cert_blob_hex:
+        subprocess.run(
+            [str(wine_bin), "reg", "add", rf"HKLM\Software\Microsoft\SystemCertificates\Root\Certificates\{cert_thumb}", "/v", "Blob", "/t", "REG_BINARY", "/d", cert_blob_hex, "/f"],
+            env=reg_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=20, check=False,
+        )
+
+
 def run_wine(argv, wine_env=None):
     server = os.environ["WINESERVER_BIN"]
     wine = subprocess.Popen(argv, env=wine_env)
@@ -267,6 +368,7 @@ def main(argv):
                     wine_env = dict(os.environ)
                     prev = wine_env.get("DYLD_INSERT_LIBRARIES", "")
                     wine_env["DYLD_INSERT_LIBRARIES"] = f"{hags_lib}:{prev}" if prev else str(hags_lib)
+                ensure_ngx_setup(argv[0], _resolve_wineprefix(argv[0], os.environ), os.environ.get("DLL_ROOT"), wine_env or os.environ)
                 status = run_wine(argv, wine_env=wine_env)
         finally:
             session.close()
