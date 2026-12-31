@@ -84,11 +84,21 @@
 #define D3D12_OP_CREATE_COMMITTED_RES_ASYNC 0xD3120038U
 #define D3D12_OP_COPY_DESC_BATCH            0xD3120039U
 #define D3D12_OP_CREATE_CBV_BATCH           0xD312003AU
+#define D3D12_OP_CREATE_GFX_PSO_ASYNC       0xD312003BU
+#define D3D12_OP_CREATE_COMP_PSO_ASYNC      0xD312003CU
+#define D3D12_OP_CREATE_PSO_STREAM_ASYNC    0xD312003DU
+#define D3D12_OP_COPY_DESC_MULTI            0xD312003EU
 
-/* Proxy ID encoding for async-created DEFAULT-heap texture resources (bit 63 set) */
+/* Proxy ID encoding for async-created resources (bit 63) & PSOs (bit 62, bit 63==0) */
 #define D3D12_ASYNC_RES_FLAG          (1ULL << 63)
 #define D3D12_ASYNC_RES_SLOTS         65536U
 #define D3D12_ASYNC_RES_MASK          (D3D12_ASYNC_RES_SLOTS - 1U)
+
+#define D3D12_ASYNC_PSO_FLAG          (1ULL << 62)
+#define D3D12_ASYNC_PSO_TAG_MASK      (3ULL << 62)
+#define D3D12_IS_ASYNC_PSO(h)         (((h) & D3D12_ASYNC_PSO_TAG_MASK) == D3D12_ASYNC_PSO_FLAG)
+#define D3D12_ASYNC_PSO_SLOTS         65536U
+#define D3D12_ASYNC_PSO_MASK          (D3D12_ASYNC_PSO_SLOTS - 1U)
 
 /* ---- Command Queue ---- */
 #define D3D12_OP_QUEUE_EXEC           0xD3120040U
@@ -210,6 +220,9 @@ struct d3d12_w_ring_barrier {
 #define D3D12_OP_CL_LAUNCH_CUBIN      0xD3120143U
 #define D3D12_OP_CL_SET_GFX_ROOT_BATCH  0xD3120144U
 #define D3D12_OP_CL_SET_COMP_ROOT_BATCH 0xD3120145U
+#define D3D12_OP_CL_GFX_DRAW_PACK       0xD3120146U
+#define D3D12_OP_CL_DRAW_IDX_BATCH      0xD3120147U
+#define D3D12_OP_CL_EXEC_IND_BATCH      0xD3120148U
 
 /* ---- Wine Unix-callout function numbers (d3d12core.dll -> d3d12core.so) ---- */
 #define D3D12_UOP_INIT                0U
@@ -620,13 +633,54 @@ struct d3d12_w_cl_copy_tex {
    uint32_t box_left, box_top, box_front, box_right, box_bottom, box_back;
 };
 struct d3d12_w_cl_root_u64 { uint64_t cl; uint32_t root_idx, _pad; uint64_t val; };
-#define D3D12_ROOT_BATCH_MAX   16U
+#define D3D12_ROOT_BATCH_MAX   32U
 #define D3D12_ROOT_KIND_CBV    0U
 #define D3D12_ROOT_KIND_TABLE  1U
 #define D3D12_ROOT_KIND_SRV    2U
 #define D3D12_ROOT_KIND_UAV    3U
+#define D3D12_ROOT_KIND_32C    4U /* _pad = dst_off (u16), val = u32 constant */
+#define D3D12_ROOT_KIND_32C2   5U /* _pad = dst_off (u16), val = lo32 | (hi32 << 32) */
 struct d3d12_w_root_batch_item { uint32_t root_idx; uint16_t kind, _pad; uint64_t val; };
 struct d3d12_w_cl_root_batch_hdr { uint64_t cl; uint32_t count, _pad; };
+
+/* Fused single-ring graphics state + draw/indirect packet (D3D12_OP_CL_GFX_DRAW_PACK) */
+#define D3D12_GFX_PACK_ACT_NONE      0U
+#define D3D12_GFX_PACK_ACT_DRAW_IDX  1U
+#define D3D12_GFX_PACK_ACT_DRAW_INST 2U
+#define D3D12_GFX_PACK_ACT_EXEC_IND  3U
+#define D3D12_GFX_PACK_ACT_MASK      0x3U
+#define D3D12_GFX_PACK_HAS_RS        (1U << 2)
+#define D3D12_GFX_PACK_HAS_PSO       (1U << 3)
+#define D3D12_GFX_PACK_HAS_TOPO      (1U << 4)
+#define D3D12_GFX_PACK_HAS_IB        (1U << 5)
+#define D3D12_GFX_PACK_NULL_IB       (1U << 6)
+#define D3D12_GFX_PACK_MAX_VBS       16U
+
+struct d3d12_w_cl_gfx_pack_hdr {
+   uint64_t cl;
+   uint16_t flags;
+   uint16_t vb_mask; /* bit s (0..15) => 16B {u64 loc, u32 sz, u32 stride} follows */
+   uint8_t  n_roots; /* 0..D3D12_ROOT_BATCH_MAX x d3d12_w_root_batch_item */
+   uint8_t  _pad[3];
+};
+struct d3d12_w_gfx_pack_ib {
+   uint64_t buf_loc;
+   uint32_t size_bytes;
+   uint32_t format;
+};
+struct d3d12_w_gfx_pack_draw_idx {
+   uint32_t idx_cnt, inst_cnt, start_idx;
+   int32_t  base_vtx;
+   uint32_t start_inst, _pad;
+};
+struct d3d12_w_gfx_pack_draw_inst {
+   uint32_t vtx_cnt, inst_cnt, start_vtx, start_inst;
+};
+struct d3d12_w_gfx_pack_exec_ind {
+   uint64_t cmd_sig;
+   uint32_t max_cmd_count, _pad;
+   uint64_t arg_buf, arg_off, cnt_buf, cnt_off;
+};
 struct d3d12_w_cl_root_32c { uint64_t cl; uint32_t root_idx, src_data, dst_off, _pad; };
 struct d3d12_w_cl_root_32cs { uint64_t cl; uint32_t root_idx, num_vals, dst_off, _pad; /* num_vals x uint32 */ };
 struct d3d12_w_cl_set_heaps { uint64_t cl; uint32_t count, _pad; uint64_t heaps[2]; };
@@ -798,7 +852,8 @@ struct d3d12_w_copy_desc_simple {
    uint32_t heap_type;
 };
 
-#define D3D12_DESC_BATCH_MAX 64U
+#define D3D12_DESC_BATCH_MAX 256U
+#define D3D12_COPY_MULTI_MAX 128U
 
 struct d3d12_w_copy_desc_span {
    uint64_t src_start;
@@ -815,8 +870,24 @@ struct d3d12_w_copy_desc_batch {
    /* Followed by: num_spans x d3d12_w_copy_desc_span */
 };
 
+struct d3d12_w_copy_multi_item {
+   uint64_t dst_start;
+   uint64_t src_start;
+   uint32_t num_descs;
+   uint32_t _pad;
+};
+
+struct d3d12_w_copy_desc_multi {
+   uint64_t dev_handle;
+   uint16_t count;
+   uint16_t heap_type;
+   uint32_t _pad;
+   /* Followed by: count x d3d12_w_copy_multi_item */
+};
+
 struct d3d12_w_create_cbv_item {
    uint64_t cpu_dest;
+   uint64_t copy_dst; /* optional fused 1-desc CBV_SRV_UAV CopyDescriptorsSimple dest (0 = none) */
    uint64_t buf_location;
    uint32_t size_in_bytes;
    uint32_t has_desc;
@@ -827,6 +898,32 @@ struct d3d12_w_create_cbv_batch {
    uint32_t count;
    uint32_t _pad;
    /* Followed by: count x d3d12_w_create_cbv_item */
+};
+
+#define D3D12_CL_ACTION_BATCH_MAX 64U
+
+struct d3d12_w_cl_draw_idx_batch_hdr {
+   uint64_t cl;
+   uint32_t count;
+   uint32_t _pad;
+   /* Followed by: count x d3d12_w_gfx_pack_draw_idx (24B each) */
+};
+
+struct d3d12_w_exec_ind_item {
+   uint32_t max_cmd_count;
+   uint32_t _pad;
+   uint64_t arg_off;
+   uint64_t cnt_off;
+};
+
+struct d3d12_w_cl_exec_ind_batch_hdr {
+   uint64_t cl;
+   uint64_t cmd_sig;
+   uint64_t arg_buf;
+   uint64_t cnt_buf;
+   uint32_t count;
+   uint32_t _pad;
+   /* Followed by: count x d3d12_w_exec_ind_item (24B each) */
 };
 
 struct d3d12_w_cl_exec_indirect {
