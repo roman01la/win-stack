@@ -1,14 +1,16 @@
 # win-stack
 
-> **Full Setup Guide:** See **[nvgpu-apple-kext/README.md](https://github.com/roman01la/nvgpu-apple-kext#readme)** for hardware, macOS/Recovery OS, firmware, and Windows gaming setup.
+> **Full Setup Guide & `.pkg` Installer:** See **[nvgpu-apple-kext/README.md](https://github.com/roman01la/nvgpu-apple-kext#readme)** for hardware, macOS/Recovery OS, firmware, and Windows gaming setup, or install **[`NVGPU-macOS-1.2.6-macOS15-arm64.pkg`](https://github.com/roman01la/nvgpu-installer/releases/latest)** directly for a zero-toolchain setup.
 
 Windows gaming, Wine/Sikarugir launcher scripts, `d3d12-vm-proxy`, `vk-arm64-thunk`, `hags-shim`, `nvngx`, and a Wine 11 builtin PE `nvcuda.dll` + macOS `x86_64` `nvcuda.so` CUDA shim for running DirectX 11/12, Vulkan, and CUDA workloads on an external **NVIDIA GeForce RTX 5070 (GB205)** eGPU over USB4/Thunderbolt on Apple Silicon macOS.
 
-This repository works with:
+Part of the five-repo NVGPU stack:
 
 - **[nvgpu-apple-kext](https://github.com/roman01la/nvgpu-apple-kext)** — `NVGPUDirect.kext`, GSP-RM bring-up, compute/engine drivers, and `nvgpu-brokerd` (used by standalone CUDA workloads).
 - **[nvidia-linux-icd](https://github.com/roman01la/nvidia-linux-icd)** — Hypervisor.framework ARM64 Linux micro-VM (`nv-vm`) running the official NVIDIA 620.85.02 ARM64 Linux Vulkan ICD + native ARM64 VKD3D-Proton 3.2 (`nvidia-linux-d3d12`, the sole graphics backend).
+- **[mesa-nvk-macos](https://github.com/roman01la/mesa-nvk-macos)** — Native macOS port of open-source Mesa NVK + NAK producing Universal `libvulkan_nouveau.dylib`.
 - **win-stack** *(this repo)* — Non-destructive Wine/Sikarugir launchers, `d3d12-vm-proxy`, `vk-arm64-thunk`, `vkd3d-arm64-offload`, `hags-shim`, `nvngx`, Windows `nvcuda.dll` shim, and DX11/DX12/CUDA verification tests.
+- **[nvgpu-installer](https://github.com/roman01la/nvgpu-installer)** — Self-contained macOS `.pkg` installer, `nvgpu` CLI, and zero-Terminal **NVGPU Monitor** menu-bar app.
 
 ## Contents
 
@@ -17,11 +19,11 @@ This repository works with:
 | `sikarugir-rtx5070` | Non-destructive launcher targeting an existing Sikarugir `Steam.app` prefix without modifying the app bundle. Auto-starts/reuses `nv-vm` and shuts it down cleanly via `SIGTERM`. |
 | `wine-rtx5070` | Minimal launcher for standalone Wine Staging (`prefix-rtx5070`). |
 | `rtx5070-env.sh`, `rtx5070_session.py` | Shared `nvidia-linux-d3d12` environment setup, automatic per-game shader cache selection, Wine override configuration, and clean GSP-halt session supervisor. |
-| `d3d12-vm-proxy/` | Wine 11 builtin PE `d3d12.dll` / `d3d12core.dll` + macOS `x86_64` `d3d12core.so` proxy forwarding D3D12 over lock-free shared-memory rings, zero-IPC `sem_pool`, fast-lane RPC channels, and adaptive YCoCg Metal WSI to `nvidia-linux-icd`'s guest ARM64 VKD3D-Proton 3.2 server. |
-| `vk-arm64-thunk/` | Thin `x86_64` Vulkan ICD shim (`libvulkan_nouveau_thunk.dylib`) forwarding DXVK/Vulkan/surface creation calls to `nv-vm`, plus shared Metal presentation (`vk_thunk_metal.m`), optional zero-RTX-cost overlay (`vk_thunk_hud.m`), and Mac-side optical-flow 2× frame generation (`vk_thunk_mac_fg.m`). |
+| `d3d12-vm-proxy/` | Wine 11 builtin PE `d3d12.dll` / `d3d12core.dll` + macOS `x86_64` `d3d12core.so` proxy forwarding D3D12 over lock-free `256 KiB` ping-pong shared-memory rings, super-batched `GfxDrawPack`/`CompDispPk`/`DescStream` packets, per-CL state elision, async PSO creation, zero-IPC `sem_pool`, and adaptive YCoCg Metal WSI to `nvidia-linux-icd`. |
+| `vk-arm64-thunk/` | Thin `x86_64` Vulkan ICD shim (`libvulkan_nouveau_thunk.dylib`) forwarding DXVK/Vulkan/surface creation calls to `nv-vm`, plus shared Metal presentation (`vk_thunk_metal.m` with MetalFX SpatialScaler + CAS), optional zero-RTX-cost overlay (`vk_thunk_hud.m`), and Mac-side optical-flow 2× frame generation (`vk_thunk_mac_fg.m`). |
 | `vkd3d-arm64-offload/` | Native `arm64` `vkd3d-shader`/`dxil-spirv` compiler dylib (`libvkd3d_shader_arm64.dylib`) loaded by `nv-vm`, plus the `vkd3d-proton-src` and `widl` trees used by `nvidia-linux-icd`. |
-| `hags-shim/` | Wine `D3DKMTQueryAdapterInfo` (`KMTQAITYPE_WDDM_2_7_CAPS`) Hardware-Accelerated GPU Scheduling shim enabling DLSS 4 Frame Generation / Multi-Frame Generation (enabled by default). |
-| `nvngx/` | Open-source NGX core loader (`nvngx.dll` / `_nvngx.dll`). |
+| `hags-shim/` | Universal (`x86_64` + `arm64`) `DYLD_INSERT_LIBRARIES` shim exposing WDDM 2.7 HAGS caps (`D3DKMTQueryAdapterInfo`) for DLSS 4 Multi-Frame Generation, plus Rosetta 2 / Wine CPU scheduling optimizations (`swtch_pri(0)`-free progressive `NtYieldExecution` backoff, engine-agnostic Win32 → macOS P-core QoS worker promotion, and `ntdll` wait-hook deferred `SetThreadPriority` application). |
+| `nvngx/` | Open-source MIT NGX core loader (`nvngx.dll` / `_nvngx.dll`) with deterministic Authenticode PE signing (`sign_pe_authenticode.py` + `ngx_root.cer` root-store registration for `WinVerifyTrust` titles), powering DLSS 4 Super Resolution, Ray Reconstruction, and 2×–4× Multi-Frame Generation. |
 | `nvcuda-shim/` | Wine 11 builtin PE `nvcuda.dll` (`nvcuda=b`) + macOS `x86_64` `nvcuda.so` Unix-callout library linking `libnvgpu_compute.dylib`. |
 | `scripts/build-arm64-wineserver.sh` | Builds a native `arm64` `wineserver` for Wine Staging 11.23 with `WINESERVER_X86_64_CLIENTS=1`. |
 | `tests/` | Windows x64 test binaries (`dx11_rtx5070_test.c`, `dx12_rtx5070_test.c`, `cuda_rtx5070_test.c`), `run_dx.py`, and offline `test_launchers.py`. |

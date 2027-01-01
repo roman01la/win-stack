@@ -9,11 +9,11 @@ Windows gaming launchers (Wine / Sikarugir), `d3d12-vm-proxy`, `vk-arm64-thunk`,
 | `sikarugir-rtx5070` | Non-destructive launcher targeting an existing Sikarugir `Steam.app` prefix via env vars (auto-starts/reuses `nv-vm` and halts it cleanly with `SIGTERM`). |
 | `wine-rtx5070` | Minimal launcher for standalone Wine Staging (`prefix-rtx5070`). |
 | `rtx5070-env.sh`, `rtx5070_session.py` | `nvidia-linux-d3d12` environment setup, automatic per-game shader cache derivation (`glcache_<slug>.pack`), Wine overrides, and GSP-halt supervision. |
-| `d3d12-vm-proxy/` | Wine 11 builtin PE `d3d12.dll` / `d3d12core.dll` + macOS `x86_64` `d3d12core.so` proxy forwarding D3D12 over shared-memory rings and `sem_pool` to `nvidia-linux-icd`. |
-| `vk-arm64-thunk/` | Thin `x86_64` Vulkan ICD shim (`libvulkan_nouveau_thunk.dylib`) talking to `nv-vm`, plus `vk_thunk_metal.m`, `vk_thunk_hud.m`, and `vk_thunk_mac_fg.m`. |
+| `d3d12-vm-proxy/` | Wine 11 builtin PE `d3d12.dll` / `d3d12core.dll` + macOS `x86_64` `d3d12core.so` proxy forwarding D3D12 over `256 KiB` ping-pong shared-memory rings, fused `GfxDrawPack`/`CompDispPk`/`DescStream` ops, and `sem_pool` to `nvidia-linux-icd`. |
+| `vk-arm64-thunk/` | Thin `x86_64` Vulkan ICD shim (`libvulkan_nouveau_thunk.dylib`) talking to `nv-vm`, plus `vk_thunk_metal.m` (MetalFX + CAS), `vk_thunk_hud.m`, and `vk_thunk_mac_fg.m`. |
 | `vkd3d-arm64-offload/` | Native `arm64` `libvkd3d_shader_arm64.dylib` compiler loaded by `nv-vm`, plus `build/vkd3d-proton-src` and `build/tools/widl` required by `nvidia-linux-icd`. |
-| `hags-shim/` | Wine `D3DKMTQueryAdapterInfo` HAGS shim (enabled by default). |
-| `nvngx/` | Open-source NGX core loader (`nvngx.dll` / `_nvngx.dll`). |
+| `hags-shim/` | Wine `D3DKMTQueryAdapterInfo` HAGS shim + `swtch_pri(0)`-free `NtYieldExecution` backoff and engine-agnostic P-core worker QoS / `ntdll` wait-hook priority promotion. |
+| `nvngx/` | Open-source Authenticode-signed NGX core loader (`nvngx.dll` / `_nvngx.dll` + `ngx_root.cer`). |
 | `nvcuda-shim/` | Wine 11 builtin PE `nvcuda.dll` + macOS `x86_64` `nvcuda.so` targeting `nvgpu-brokerd` / `libnvgpu_compute.dylib`. |
 | `tests/` | Windows x64 tests (`dx11_rtx5070_test.c`, `dx12_rtx5070_test.c`, `cuda_rtx5070_test.c`), `run_dx.py`, and offline `test_launchers.py`. |
 

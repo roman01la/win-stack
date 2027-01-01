@@ -11,7 +11,6 @@
 /vkd3d-proton-3.2/
 /dxvk-nvapi/
 /vkquake-win64/
-/sikarugir-rtx5070-dlls
 /d3d12-vm-dlls/
 *.tar.gz
 *.tar.xz
@@ -27,8 +26,6 @@
 /vk-arm64-thunk/build/
 /vkd3d-arm64-offload/build/
 /nvngx/build/
-/ptxjit/bin/
-/ptxjit/verify_dlss_cubins
 **/__pycache__/
 *.cache
 *.cache.write
@@ -42,4 +39,3 @@
 *.o
 *.so
 *.dylib
-/vk_x64_probe
