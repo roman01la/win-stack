@@ -118,6 +118,8 @@ struct thunk_conn {
    os_unfair_lock  wake_lock;
    bool            is_helper_exe;
    uint32_t        helper_pres_cnt;
+   uint32_t        helper_sub_cnt;
+   uint64_t        helper_last_throttle_ns;
 };
 
 struct thunk_instance {
@@ -893,8 +895,10 @@ static struct thunk_conn *thunk_connect(void) {
                   const char *base = slash1 > slash2 ? (slash1 + 1) : (slash2 ? (slash2 + 1) : p);
                   static const char *const k_helpers[] = {
                      "steam.exe", "steamwebhelper.exe", "steamservice.exe", "steamerrorreporter.exe",
+                     "gameoverlayui.exe", "gameoverlayui64.exe", "steamsysinfo.exe",
                      "launcher.exe", "launcherpatcher.exe", "socialclubhelper.exe",
                      "rockstarservice.exe", "rockstarerrorhandler.exe", "playrdr2.exe",
+                     "playgtav.exe", "gtavlauncher.exe",
                      "redprelauncher.exe", "explorer.exe", "services.exe", "winedevice.exe",
                      "crashreporter.exe", NULL
                   };
@@ -903,6 +907,12 @@ static struct thunk_conn *thunk_connect(void) {
                         c->is_helper_exe = true;
                         break;
                      }
+                  }
+                  if (!c->is_helper_exe &&
+                      (strcasestr(base, "helper") != NULL ||
+                       strcasestr(base, "overlay") != NULL ||
+                       strcasestr(base, "subprocess") != NULL)) {
+                     c->is_helper_exe = true;
                   }
                   struct nvk_vkd_hdr ash = { NVK_VKD_MAGIC, NVK_VKD_OP_SET_APP_CACHE, (uint32_t)(al + 1), 0 };
                   struct nvk_vkd_hdr arh;
@@ -2678,6 +2688,34 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkUnmapMemory2(
 /* ============================================================================
  * Queue submits & waits (drain async-control ring + re-arm VRAM_SHADOW)
  * ============================================================================ */
+static uint64_t thunk_now_ns(void);
+
+static void thunk_maybe_throttle_bg_helper_submit(struct thunk_device *dev) {
+   if (!dev || !dev->conn) return;
+   struct thunk_conn *conn = dev->conn;
+   const struct nvk_vkd_direct_ctrl_hdr *ctrl =
+      (const struct nvk_vkd_direct_ctrl_hdr *)conn->direct_ctrl;
+   if (!ctrl || __atomic_load_n(&ctrl->ring_active, __ATOMIC_RELAXED) == 0) return;
+   /* Any secondary Vulkan device that does not own the active SPSC ring while
+    * ring_active == 1 (or any known helper executable) is an offscreen launcher/CEF helper. */
+   if (!conn->is_helper_exe && dev->ring_slab != NULL) return;
+   uint32_t hsc = __atomic_add_fetch(&conn->helper_sub_cnt, 1U, __ATOMIC_RELAXED);
+   /* Let the first 40 helper submits run unthrottled for startup handshakes, then
+    * pace offscreen helper CEF/compositor submits (e.g. Rockstar Launcher.exe /
+    * SocialClubHelper.exe) to ~0.5 Hz (allowing a 40ms multi-submit burst per frame,
+    * then sleeping 2.0s) while the active 3D game holds ring_active, waking within 100ms
+    * when the game exits. */
+   if (hsc <= 40U) return;
+   uint64_t now = thunk_now_ns();
+   uint64_t prev = __atomic_load_n(&conn->helper_last_throttle_ns, __ATOMIC_RELAXED);
+   if (prev != 0ULL && now >= prev && now - prev < 40000000ULL) return;
+   for (int s = 0; s < 20; s++) {
+      if (!__atomic_load_n(&ctrl->ring_active, __ATOMIC_RELAXED)) break;
+      usleep(100000);
+   }
+   __atomic_store_n(&conn->helper_last_throttle_ns, thunk_now_ns(), __ATOMIC_RELAXED);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkQueueSubmit(
    VkQueue queue, uint32_t submitCount, const VkSubmitInfo *pSubmits, VkFence fence) {
    struct thunk_queue *q = (struct thunk_queue *)queue;
@@ -2766,6 +2804,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkQueueSubmit(
             thunk_send_ring_slot(q->dev, THUNK_SUBMIT_RING_SLOT, sop, abuf, (uint32_t)total);
             if (abuf != astack) free(abuf);
             thunk_buf_fini(&b);
+            if (q->dev)
+               thunk_maybe_throttle_bg_helper_submit(q->dev);
             return VK_SUCCESS;
          }
          thunk_drain_submit_ring(q->dev);
@@ -2775,6 +2815,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkQueueSubmit(
          free(rp);
          if (abuf != astack) free(abuf);
          thunk_buf_fini(&b);
+         if (rc == 0 && q->dev)
+            thunk_maybe_throttle_bg_helper_submit(q->dev);
          return rc == 0 ? (VkResult)rv : VK_ERROR_DEVICE_LOST;
       }
    }
@@ -2790,6 +2832,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkQueueSubmit(
    uint8_t *rp = NULL; uint32_t rl = 0; int64_t rv = 0;
    int rc = thunk_rpc_vk_call(q->dev->conn, 0xFFFF0020U /* QUEUE_SUBMIT */, b.data, (uint32_t)b.len, &rp, &rl, &rv);
    free(rp); thunk_buf_fini(&b);
+   if (rc == 0 && q->dev)
+      thunk_maybe_throttle_bg_helper_submit(q->dev);
    return rc == 0 ? (VkResult)rv : VK_ERROR_DEVICE_LOST;
 }
 
@@ -2892,6 +2936,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkQueueSubmit2(
             thunk_send_ring_slot(q->dev, THUNK_SUBMIT_RING_SLOT, sop, abuf, (uint32_t)total);
             if (abuf != astack) free(abuf);
             thunk_buf_fini(&b);
+            if (q->dev)
+               thunk_maybe_throttle_bg_helper_submit(q->dev);
             return VK_SUCCESS;
          }
          thunk_drain_submit_ring(q->dev);
@@ -2901,6 +2947,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkQueueSubmit2(
          free(rp);
          if (abuf != astack) free(abuf);
          thunk_buf_fini(&b);
+         if (rc == 0 && q->dev)
+            thunk_maybe_throttle_bg_helper_submit(q->dev);
          return rc == 0 ? (VkResult)rv : VK_ERROR_DEVICE_LOST;
       }
    }
@@ -2916,6 +2964,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkQueueSubmit2(
    uint8_t *rp = NULL; uint32_t rl = 0; int64_t rv = 0;
    int rc = thunk_rpc_vk_call(q->dev->conn, 0xFFFF0021U /* QUEUE_SUBMIT2 */, b.data, (uint32_t)b.len, &rp, &rl, &rv);
    free(rp); thunk_buf_fini(&b);
+   if (rc == 0 && q->dev)
+      thunk_maybe_throttle_bg_helper_submit(q->dev);
    return rc == 0 ? (VkResult)rv : VK_ERROR_DEVICE_LOST;
 }
 
@@ -3926,9 +3976,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkQueuePresentKHR(
             while (sem_pool_read(q->dev, sc->present_sem_id) < seq && thunk_now_ns() < dl)
                nvk_vkd_cpu_pause();
          }
-         nvk_thunk_metal_blit_and_present_ex(sc->mtl, sc->staging_cpus[img_idx], sc->mtl_bufs[img_idx],
-                                             sc->width, sc->height, sc->row_pitch,
-                                             sc->packed_422, sc->is_srgb);
+         uint32_t wsi_fl = (q->dev && q->dev->conn && q->dev->conn->is_helper_exe)
+            ? NVK_WSI_FLAG_HELPER_APP : 0U;
+         nvk_thunk_metal_blit_and_present_flags(sc->mtl, sc->staging_cpus[img_idx], sc->mtl_bufs[img_idx],
+                                                sc->width, sc->height, sc->row_pitch,
+                                                sc->packed_422 ? 1U : 0U, sc->is_srgb, wsi_fl);
       }
       if (res == VK_SUCCESS && pid_info && pid_info->pPresentIds && i < pid_info->swapchainCount) {
          uint64_t pid = pid_info->pPresentIds[i];
@@ -3958,6 +4010,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkQueuePresentKHR(
             if (!__atomic_load_n(&ctrl->ring_active, __ATOMIC_RELAXED)) break;
             usleep(100000);
          }
+         __atomic_store_n(&q->dev->conn->helper_last_throttle_ns, thunk_now_ns(), __ATOMIC_RELAXED);
       } else {
          usleep(50000);
       }

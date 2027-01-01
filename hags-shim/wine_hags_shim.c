@@ -1181,7 +1181,7 @@ static bool is_helper_exe(const char *base) {
       "crashreporter.exe", "redengineerrorreporter.exe", "crs-handler.exe",
       "redprelauncher.exe", "ueprereqsetup_x64.exe", "vc_redist.x64.exe",
       "launcher.exe", "launcherpatcher.exe", "socialclubhelper.exe",
-      "rockstarservice.exe", "rockstarerrorhandler.exe", "playrdr2.exe",
+      "rockstarservice.exe", "rockstarerrorhandler.exe", "playrdr2.exe", "playgtav.exe", "gtavlauncher.exe",
       "wineboot.exe", "winemenubuilder.exe", "start.exe", "wine_input_ctrl.exe", NULL
    };
    for (int i = 0; k_helpers[i]; i++) {

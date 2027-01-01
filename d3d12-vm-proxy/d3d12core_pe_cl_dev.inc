@@ -17,6 +17,9 @@ static inline void cl_reset_tracked_state(struct px_cmd_list *c, uint64_t initia
    c->cur_stencil_ref = 0U;
    c->cur_topo_valid = false;
    c->cur_stencil_valid = false;
+   c->cur_dbounds_valid = false;
+   c->cur_vp1_valid = false;
+   c->cur_sc1_valid = false;
 }
 
 static void cl_flush_tape_raw(struct px_cmd_list *cl) {
@@ -90,6 +93,9 @@ static void cl_emit_gfx_pack(struct px_cmd_list *c, uint16_t action,
    if (fl & D3D12_GFX_PACK_HAS_PSO)     plen += 8U;
    if (fl & D3D12_GFX_PACK_HAS_TOPO)    plen += 8U;
    if (fl & D3D12_GFX_PACK_HAS_STENCIL) plen += 8U;
+   if (fl & D3D12_GFX_PACK_HAS_DBOUNDS) plen += 8U;
+   if (fl & D3D12_GFX_PACK_HAS_VP1)     plen += (uint32_t)sizeof(D3D12_VIEWPORT);
+   if (fl & D3D12_GFX_PACK_HAS_SC1)     plen += (uint32_t)sizeof(D3D12_RECT);
    plen += (uint32_t)nr * (uint32_t)sizeof(struct d3d12_w_root_batch_item);
    plen += n_vbs * (uint32_t)sizeof(D3D12_VERTEX_BUFFER_VIEW);
    if (fl & D3D12_GFX_PACK_HAS_IB)      plen += (uint32_t)sizeof(struct d3d12_w_gfx_pack_ib);
@@ -121,6 +127,19 @@ static void cl_emit_gfx_pack(struct px_cmd_list *c, uint16_t action,
       uint32_t sr[2] = { c->pend_stencil_ref, 0U };
       memcpy(cur, sr, 8U);
       cur += 8U;
+   }
+   if (fl & D3D12_GFX_PACK_HAS_DBOUNDS) {
+      float db[2] = { c->pend_dbounds_min, c->pend_dbounds_max };
+      memcpy(cur, db, 8U);
+      cur += 8U;
+   }
+   if (fl & D3D12_GFX_PACK_HAS_VP1) {
+      memcpy(cur, &c->pend_vp1, sizeof(D3D12_VIEWPORT));
+      cur += sizeof(D3D12_VIEWPORT);
+   }
+   if (fl & D3D12_GFX_PACK_HAS_SC1) {
+      memcpy(cur, &c->pend_sc1, sizeof(D3D12_RECT));
+      cur += sizeof(D3D12_RECT);
    }
    if (nr > 0) {
       size_t rsz = (size_t)nr * sizeof(struct d3d12_w_root_batch_item);
@@ -491,6 +510,19 @@ static void STDMETHODCALLTYPE cl_IASetPrimitiveTopology(ID3D12GraphicsCommandLis
 static void STDMETHODCALLTYPE cl_RSSetViewports(ID3D12GraphicsCommandList10 *This, UINT n, const D3D12_VIEWPORT *vps) {
    if (n == 0 || !vps) return;
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   if (n == 1U) {
+      if (c->cur_vp1_valid && memcmp(&c->cur_vp1, vps, sizeof(D3D12_VIEWPORT)) == 0) return;
+      c->cur_vp1 = vps[0];
+      c->cur_vp1_valid = true;
+      if (c->type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+         cl_prepare_gfx_stage(c);
+         c->pend_vp1 = vps[0];
+         c->pend_flags |= (uint16_t)(D3D12_GFX_PACK_HAS_VP1 | D3D12_GFX_PACK_DIRTY);
+         return;
+      }
+   } else {
+      c->cur_vp1_valid = false;
+   }
    uint32_t sz = (uint32_t)(sizeof(struct d3d12_w_cl_viewports) + (size_t)n * sizeof(D3D12_VIEWPORT));
    uint8_t *p = cl_tape_alloc(c, D3D12_OP_CL_RS_SET_VIEWPORTS, sz);
    if (!p) return;
@@ -501,6 +533,19 @@ static void STDMETHODCALLTYPE cl_RSSetViewports(ID3D12GraphicsCommandList10 *Thi
 static void STDMETHODCALLTYPE cl_RSSetScissorRects(ID3D12GraphicsCommandList10 *This, UINT n, const D3D12_RECT *rs) {
    if (n == 0 || !rs) return;
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   if (n == 1U) {
+      if (c->cur_sc1_valid && memcmp(&c->cur_sc1, rs, sizeof(D3D12_RECT)) == 0) return;
+      c->cur_sc1 = rs[0];
+      c->cur_sc1_valid = true;
+      if (c->type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+         cl_prepare_gfx_stage(c);
+         c->pend_sc1 = rs[0];
+         c->pend_flags |= (uint16_t)(D3D12_GFX_PACK_HAS_SC1 | D3D12_GFX_PACK_DIRTY);
+         return;
+      }
+   } else {
+      c->cur_sc1_valid = false;
+   }
    uint32_t sz = (uint32_t)(sizeof(struct d3d12_w_cl_scissors) + (size_t)n * sizeof(D3D12_RECT));
    uint8_t *p = cl_tape_alloc(c, D3D12_OP_CL_RS_SET_SCISSORS, sz);
    if (!p) return;
@@ -993,6 +1038,20 @@ static void STDMETHODCALLTYPE cl_AtomicCopyUINT(ID3D12GraphicsCommandList10 *T, 
 static void STDMETHODCALLTYPE cl_AtomicCopyUINT64(ID3D12GraphicsCommandList10 *T, ID3D12Resource *a, UINT64 b, ID3D12Resource *c, UINT64 d, UINT e, ID3D12Resource *const *f, const D3D12_SUBRESOURCE_RANGE_UINT64 *g) { (void)T;(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g; }
 static void STDMETHODCALLTYPE cl_OMSetDepthBounds(ID3D12GraphicsCommandList10 *This, FLOAT fmin, FLOAT fmax) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   if (c->cur_dbounds_valid &&
+       memcmp(&c->cur_dbounds_min, &fmin, sizeof(FLOAT)) == 0 &&
+       memcmp(&c->cur_dbounds_max, &fmax, sizeof(FLOAT)) == 0)
+      return;
+   c->cur_dbounds_min = fmin;
+   c->cur_dbounds_max = fmax;
+   c->cur_dbounds_valid = true;
+   if (c->type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+      cl_prepare_gfx_stage(c);
+      c->pend_dbounds_min = fmin;
+      c->pend_dbounds_max = fmax;
+      c->pend_flags |= (uint16_t)(D3D12_GFX_PACK_HAS_DBOUNDS | D3D12_GFX_PACK_DIRTY);
+      return;
+   }
    struct d3d12_w_cl_depth_bounds *a = cl_tape_alloc(c, D3D12_OP_CL_OM_DEPTH_BOUNDS, sizeof(*a));
    if (a) { a->cl = c->remote; a->fmin = fmin; a->fmax = fmax; }
 }
@@ -1908,7 +1967,7 @@ static void pool_quar_drain_locked(struct px_device *d, bool force_all) {
    uint64_t cur_ms = GetTickCount64();
    while (d->pool_quar_cnt > 0) {
       struct buf_pool_quar *q = &d->pool_quar[d->pool_quar_head];
-      if (!force_all && (cur_ep < q->release_epoch + 8ULL || (cur_ms - q->release_ms) < 500ULL))
+      if (!force_all && (cur_ep < q->release_epoch + 16ULL || (cur_ms - q->release_ms) < 1500ULL))
          break;
       if (q->kind == POOL_KIND_DEFAULT) {
          for (uint32_t k = 0; k < q->nblks; k++) {
@@ -2147,8 +2206,20 @@ static HRESULT dev_create_committed_common(struct px_device *d, uint32_t api_ver
       }
    }
 
-   /* WS3C Part B: zero-RPC sub-allocated transient DEFAULT buffers (<= 8 MiB) via placed async */
-   if (is_ctrl_batched() && ppv && is_buf && hp->Type == D3D12_HEAP_TYPE_DEFAULT &&
+   /* WS3C Part B: zero-RPC sub-allocated transient DEFAULT buffers (<= 8 MiB) via placed async.
+    * Exclude DXR acceleration structures: vkd3d-proton caches VkAccelerationStructureKHR views on
+    * the backing VkBuffer's view_map until the heap itself is destroyed, so pooling committed
+    * BLAS/TLAS buffers onto persistent cbuf_heaps leaks ZONE_DMA32 AS handles and risks slice
+    * reuse collisions across streaming pass transitions. */
+#ifndef D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE
+#define D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE 0x100U
+#endif
+#ifndef D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE
+#define D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE 0x400000U
+#endif
+   bool is_rtas = ((uint32_t)rd1->Flags & (uint32_t)D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE) != 0U ||
+                  (api_ver < 3U && (init_state & (uint32_t)D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE) != 0U);
+   if (is_ctrl_batched() && ppv && is_buf && !is_rtas && hp->Type == D3D12_HEAP_TYPE_DEFAULT &&
        not_shared && rd1->Width > 0 && rd1->Width <= (8ULL << 20) &&
        rd1->Alignment <= 65536ULL && !cv) {
       uint16_t nblks = (uint16_t)((rd1->Width + 65535ULL) >> 16);
@@ -2790,40 +2861,15 @@ static inline UINT64 rtas_bucket_u64_sub(UINT64 n, UINT gran, int sub_bits) {
 }
 
 static inline UINT rtas_bucket_vert_indexed(UINT v) {
-   if (v == 0U) return 0U;
-   if (v <= 1024U) return 1024U;
-   if (v <= 8192U) return 8192U;
-   if (v <= 65536U) return 65536U;
-   if (v <= 524288U) return 524288U;
-   if (v <= 4194304U) return 4194304U;
-   return rtas_bucket_u32_sub(v, 4194304U, 0);
+   return rtas_bucket_u32_sub(v, 256U, 2);
 }
 
-static inline int rtas_geom_cmp(const D3D12_RAYTRACING_GEOMETRY_DESC *a,
-                                const D3D12_RAYTRACING_GEOMETRY_DESC *b) {
-   if (a->Type != b->Type) return (a->Type < b->Type) ? -1 : 1;
-   if (a->Flags != b->Flags) return (a->Flags < b->Flags) ? -1 : 1;
-   if (a->Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES) {
-      if (a->Triangles.Transform3x4 != b->Triangles.Transform3x4)
-         return (a->Triangles.Transform3x4 < b->Triangles.Transform3x4) ? -1 : 1;
-      if (a->Triangles.IndexFormat != b->Triangles.IndexFormat)
-         return (a->Triangles.IndexFormat < b->Triangles.IndexFormat) ? -1 : 1;
-      if (a->Triangles.VertexFormat != b->Triangles.VertexFormat)
-         return (a->Triangles.VertexFormat < b->Triangles.VertexFormat) ? -1 : 1;
-      if (a->Triangles.IndexCount != b->Triangles.IndexCount)
-         return (a->Triangles.IndexCount < b->Triangles.IndexCount) ? -1 : 1;
-      if (a->Triangles.VertexCount != b->Triangles.VertexCount)
-         return (a->Triangles.VertexCount < b->Triangles.VertexCount) ? -1 : 1;
-   } else if (a->Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS) {
-      if (a->AABBs.AABBCount != b->AABBs.AABBCount)
-         return (a->AABBs.AABBCount < b->AABBs.AABBCount) ? -1 : 1;
-   }
-   return 0;
-}
-
-static int rtas_geom_qsort_cb(const void *pa, const void *pb) {
-   return rtas_geom_cmp((const D3D12_RAYTRACING_GEOMETRY_DESC *)pa,
-                        (const D3D12_RAYTRACING_GEOMETRY_DESC *)pb);
+static inline UINT64 rtas_pad_bucketed_size(UINT64 sz) {
+   if (!sz) return 0ULL;
+   /* Conservative +3.125% + 1 KiB (256B-aligned) upper-bound pad whenever count bucketing
+    * rounded any geometry primitive/vertex/instance count, preventing sub-allocated BLAS or
+    * scratch buffer overruns across internal rtcore BVH builder thresholds. */
+   return (sz + (sz >> 5) + 1024ULL + 255ULL) & ~255ULL;
 }
 
 static bool rtas_prepare_canonical_inputs(
@@ -2840,20 +2886,18 @@ static bool rtas_prepare_canonical_inputs(
    rtas_pb_mix(&h0, &h1, ((uint64_t)in->Type << 32) | (uint64_t)in->Flags);
    *out_in = *in;
    if (in->Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
-      UINT b_nd = rtas_bucket_u32(in->NumDescs, 32U);
-      rtas_pb_mix(&h0, &h1, (uint64_t)b_nd);
-      out_in->NumDescs = b_nd;
-      *out_h0 = h0; *out_h1 = h1; *out_b_num_descs = b_nd;
+      rtas_pb_mix(&h0, &h1, (uint64_t)in->NumDescs);
+      *out_h0 = h0; *out_h1 = h1; *out_b_num_descs = in->NumDescs;
       return true;
    }
    if (in->Type != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL || in->NumDescs > 4096U)
       return false;
 
-   /* Adaptive monotonic upper-bound bucketing + canonical geometry sort:
-    * collapses O(B^NumDescs) multi-submesh combinations in Cyberpunk 2077 RT! */
-   int sub_bits = (in->NumDescs >= 2U) ? 0 : 1;
-   UINT tri_gran = (in->NumDescs >= 4U) ? 256U : 128U;
-
+   /* Preserve exact geometry order AND exact primitive/vertex/AABB counts!
+    * On NVIDIA Blackwell rtcore, vkGetAccelerationStructureBuildSizesKHR switches between
+    * distinct BVH builder algorithms across internal count thresholds (non-monotonic scratch
+    * and result sizes), so count bucketing can underestimate BLAS/scratch sizes and corrupt
+    * sub-allocated BVH nodes. Exact-key caching still deduplicates all repeated assets in 0 ns! */
    D3D12_RAYTRACING_GEOMETRY_DESC *gd = NULL;
    if (in->NumDescs > 0) {
       gd = (in->NumDescs <= gstk_cap)
@@ -2873,35 +2917,15 @@ static bool rtas_prepare_canonical_inputs(
             gd[i].Triangles.IndexFormat = src->Triangles.IndexFormat;
             gd[i].Triangles.VertexFormat = src->Triangles.VertexFormat;
             gd[i].Triangles.VertexBuffer.StrideInBytes = src->Triangles.VertexBuffer.StrideInBytes;
-            if (src->Triangles.IndexFormat != DXGI_FORMAT_UNKNOWN) {
-               UINT tris = (src->Triangles.IndexCount + 2U) / 3U;
-               gd[i].Triangles.IndexCount = rtas_bucket_u32_sub(tris, tri_gran, sub_bits) * 3U;
-               gd[i].Triangles.VertexCount = rtas_bucket_vert_indexed(src->Triangles.VertexCount);
-            } else {
-               UINT tris = (src->Triangles.VertexCount + 2U) / 3U;
-               gd[i].Triangles.VertexCount = rtas_bucket_u32_sub(tris, tri_gran, sub_bits) * 3U;
-            }
+            gd[i].Triangles.IndexCount = (src->Triangles.IndexFormat != DXGI_FORMAT_UNKNOWN)
+               ? src->Triangles.IndexCount : 0U;
+            gd[i].Triangles.VertexCount = src->Triangles.VertexCount;
          } else if (src->Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS) {
-            gd[i].AABBs.AABBCount = rtas_bucket_u64_sub(src->AABBs.AABBCount, tri_gran, sub_bits);
+            gd[i].AABBs.AABBCount = src->AABBs.AABBCount;
             gd[i].AABBs.AABBs.StrideInBytes = src->AABBs.AABBs.StrideInBytes;
          } else {
             if (*out_gheap) { free(*out_gheap); *out_gheap = NULL; }
             return false;
-         }
-      }
-      if (in->NumDescs > 1U) {
-         if (in->NumDescs <= 64U) {
-            for (UINT i = 1U; i < in->NumDescs; i++) {
-               D3D12_RAYTRACING_GEOMETRY_DESC key = gd[i];
-               UINT j = i;
-               while (j > 0 && rtas_geom_cmp(&key, &gd[j - 1U]) < 0) {
-                  gd[j] = gd[j - 1U];
-                  j--;
-               }
-               gd[j] = key;
-            }
-         } else {
-            qsort(gd, in->NumDescs, sizeof(*gd), rtas_geom_qsort_cb);
          }
       }
       out_in->DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
@@ -2916,10 +2940,12 @@ static bool rtas_prepare_canonical_inputs(
          rtas_pb_mix(&h0, &h1, ((uint64_t)(g->Triangles.Transform3x4 != 0ULL) << 48) |
                                ((uint64_t)g->Triangles.IndexFormat << 24) |
                                (uint64_t)g->Triangles.VertexFormat);
+         rtas_pb_mix(&h0, &h1, g->Triangles.VertexBuffer.StrideInBytes);
          rtas_pb_mix(&h0, &h1, ((uint64_t)g->Triangles.IndexCount << 32) |
                                (uint64_t)g->Triangles.VertexCount);
       } else {
          rtas_pb_mix(&h0, &h1, g->AABBs.AABBCount);
+         rtas_pb_mix(&h0, &h1, g->AABBs.AABBs.StrideInBytes);
       }
    }
    *out_h0 = h0; *out_h1 = h1; *out_b_num_descs = in->NumDescs;
@@ -2960,13 +2986,6 @@ static void STDMETHODCALLTYPE dev_GetRTASPrebuild(ID3D12Device14 *This, const D3
    HRESULT hr = vm_rpc_no_flush(D3D12_OP_GET_RTAS_PREBUILD, wb.data, (uint32_t)wb.len, info, (uint32_t)sizeof(*info), NULL, &rl);
    wbuf_free(&wb);
    if (can_cache && SUCCEEDED(hr) && rl >= sizeof(*info)) {
-      if (in->Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL && in->NumDescs > 1U) {
-         /* Pad +256B for any internal per-geometry tail alignment under canonical sort */
-         info->ResultDataMaxSizeInBytes = (info->ResultDataMaxSizeInBytes + 256ULL + 255ULL) & ~255ULL;
-         info->ScratchDataSizeInBytes = (info->ScratchDataSizeInBytes + 256ULL + 255ULL) & ~255ULL;
-         if (info->UpdateScratchDataSizeInBytes)
-            info->UpdateScratchDataSizeInBytes = (info->UpdateScratchDataSizeInBytes + 256ULL + 255ULL) & ~255ULL;
-      }
       AcquireSRWLockExclusive(&g_rtas_pb_lock);
       uint32_t way = RTAS_PB_CACHE_WAYS;
       for (uint32_t w = 0; w < RTAS_PB_CACHE_WAYS; w++) {
@@ -3653,11 +3672,30 @@ __declspec(dllexport) HRESULT WINAPI D3D12VMCreateDevice(
 {
    (void)g_vkd3d_marker;
    LUID dxgi_luid = resolve_dxgi_adapter_luid(pAdapter);
-   struct d3d12_w_create_device_req rq = {
-      (uint32_t)MinFeatureLevel, 0, dxgi_luid.LowPart, dxgi_luid.HighPart
-   };
+   struct {
+      struct d3d12_w_create_device_req hdr;
+      char app_name[256];
+   } rq_pkt;
+   memset(&rq_pkt, 0, sizeof(rq_pkt));
+   rq_pkt.hdr.min_feature_level = (uint32_t)MinFeatureLevel;
+   rq_pkt.hdr.flags = 0;
+   rq_pkt.hdr.adapter_luid_lo = dxgi_luid.LowPart;
+   rq_pkt.hdr.adapter_luid_hi = dxgi_luid.HighPart;
+   uint32_t rq_len = (uint32_t)sizeof(rq_pkt.hdr);
+   char exe_path[MAX_PATH];
+   DWORD elen = GetModuleFileNameA(NULL, exe_path, sizeof(exe_path));
+   if (elen > 0 && elen < sizeof(exe_path)) {
+      const char *s1 = strrchr(exe_path, '\\');
+      const char *s2 = strrchr(exe_path, '/');
+      const char *base = (s1 > s2) ? (s1 + 1) : (s2 ? (s2 + 1) : exe_path);
+      size_t bl = strlen(base);
+      if (bl > 0 && bl < sizeof(rq_pkt.app_name)) {
+         memcpy(rq_pkt.app_name, base, bl + 1U);
+         rq_len += (uint32_t)(bl + 1U);
+      }
+   }
    struct d3d12_w_create_device_resp rp; uint32_t rl = 0;
-   HRESULT hr = vm_rpc(D3D12_OP_CREATE_DEVICE, &rq, sizeof(rq), &rp, sizeof(rp), NULL, &rl);
+   HRESULT hr = vm_rpc(D3D12_OP_CREATE_DEVICE, &rq_pkt, rq_len, &rp, sizeof(rp), NULL, &rl);
    if (FAILED(hr) || rl < sizeof(rp) || !rp.dev_handle) return FAILED(hr) ? hr : E_FAIL;
    if (!ppDevice) { vm_release_guest_obj(rp.dev_handle, 0); return S_FALSE; }
    struct px_device *d = calloc(1, sizeof(*d));

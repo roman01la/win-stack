@@ -172,11 +172,12 @@ static void vm_ring_batch_raw(uint32_t slot, const uint8_t *buf, uint32_t len, u
 #define CTRL_TAPE_CAP             1048576U
 #define CTRL_TAPE_FLUSH           524288U
 #define CTRL_TAPE_CL_STREAM_FLUSH 262144U
+#define CTRL_TAPE_SLOTS           4U
 static SRWLOCK  g_ctrl_tape_lock = SRWLOCK_INIT;
 static SRWLOCK  g_ctrl_flush_lock = SRWLOCK_INIT;
-static uint8_t  g_ctrl_tapes[2][CTRL_TAPE_CAP];
+static uint8_t  g_ctrl_tapes[CTRL_TAPE_SLOTS][CTRL_TAPE_CAP];
 static uint32_t g_ctrl_tape_idx = 0;
-static uint32_t g_ctrl_tape_busy[2] = { 0, 0 };
+static uint32_t g_ctrl_tape_busy[CTRL_TAPE_SLOTS] = { 0, 0, 0, 0 };
 static uint32_t g_ctrl_flush_inflight = 0;
 static uint32_t g_ctrl_tape_len = 0;
 static uint32_t g_ctrl_tape_last_off = 0;
@@ -211,7 +212,7 @@ static void ctrl_tape_swap_and_flush_unlock(void) {
       return;
    }
    uint32_t idx = g_ctrl_tape_idx;
-   uint32_t nxt = idx ^ 1U;
+   uint32_t nxt = (idx + 1U) & (CTRL_TAPE_SLOTS - 1U);
    uint32_t loff = g_ctrl_tape_last_off;
    bool have_flush_lock = false;
    if (__builtin_expect(__atomic_load_n(&g_ctrl_tape_busy[nxt], __ATOMIC_ACQUIRE) != 0U, 0)) {
@@ -972,8 +973,19 @@ struct px_cmd_list {
    uint64_t                      cur_pso;
    uint32_t                      cur_topo;
    uint32_t                      cur_stencil_ref;
+   float                         pend_dbounds_min;
+   float                         pend_dbounds_max;
+   float                         cur_dbounds_min;
+   float                         cur_dbounds_max;
+   D3D12_VIEWPORT                pend_vp1;
+   D3D12_VIEWPORT                cur_vp1;
+   D3D12_RECT                    pend_sc1;
+   D3D12_RECT                    cur_sc1;
    bool                          cur_topo_valid;
    bool                          cur_stencil_valid;
+   bool                          cur_dbounds_valid;
+   bool                          cur_vp1_valid;
+   bool                          cur_sc1_valid;
    struct d3d12_w_gfx_pack_ib    pend_ib;
    D3D12_VERTEX_BUFFER_VIEW      pend_vbs[D3D12_GFX_PACK_MAX_VBS];
    struct d3d12_w_root_batch_item pend_roots[D3D12_ROOT_BATCH_MAX];

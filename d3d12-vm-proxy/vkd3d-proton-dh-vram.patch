@@ -1,8 +1,278 @@
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index c97af6a..6b5b0b4 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -18235,6 +18235,8 @@ static void d3d12_command_list_clear_signature_state(
+                 list->dynamic_state.vertex_strides[slot] = 0;
+                 list->dynamic_state.vertex_offsets[slot] = 0;
+                 list->dynamic_state.vertex_sizes[slot] = 0;
++                list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE;
++                list->dynamic_state.dirty_vbos |= 1u << slot;
+                 break;
+             }
+ 
+@@ -18275,6 +18277,82 @@ static void d3d12_command_list_clear_signature_state(
+     }
+ }
+ 
++/* Targeted post-DGC state invalidation: vkCmdExecuteGeneratedCommandsEXT only disturbs
++ * the bound VkPipeline and push data / root parameters of the active VkPipelineBindPoint
++ * (plus any VBO/IBO tokens in signature, already dirtied by clear_signature_state).
++ * Dynamic viewport/scissor/blend/stencil/depth/raster state and the opposite bind point
++ * remain intact on the command buffer, avoiding ~20 redundant vkCmdSet* calls per draw! */
++static void d3d12_command_list_invalidate_dgc_state(
++        struct d3d12_command_list *list,
++        const struct d3d12_command_signature *signature)
++{
++    list->current_pipeline = VK_NULL_HANDLE;
++    list->command_buffer_pipeline = VK_NULL_HANDLE;
++
++    if (signature->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE)
++        d3d12_command_list_invalidate_root_parameters(list, &list->compute_bindings, true, NULL);
++    else
++        d3d12_command_list_invalidate_root_parameters(list, &list->graphics_bindings, true, NULL);
++}
++
++static bool vkd3d_dynamic_state_non_vbo_equal(
++        const struct vkd3d_dynamic_state *a,
++        const struct vkd3d_dynamic_state *b)
++{
++    uint32_t vp_cnt;
++
++    if (a->viewport_count != b->viewport_count ||
++            a->scissor_count != b->scissor_count ||
++            a->multiple_viewports != b->multiple_viewports ||
++            a->rasterization_samples != b->rasterization_samples ||
++            a->view_mask != b->view_mask ||
++            a->dsv_plane_write_enable != b->dsv_plane_write_enable ||
++            a->stencil_front.reference != b->stencil_front.reference ||
++            a->stencil_front.write_mask != b->stencil_front.write_mask ||
++            a->stencil_back.reference != b->stencil_back.reference ||
++            a->stencil_back.write_mask != b->stencil_back.write_mask ||
++            a->index_buffer_strip_cut_value != b->index_buffer_strip_cut_value ||
++            a->primitive_topology != b->primitive_topology ||
++            a->vk_primitive_topology != b->vk_primitive_topology ||
++            a->pipeline_stack_size != b->pipeline_stack_size ||
++            a->min_depth_bounds != b->min_depth_bounds ||
++            a->max_depth_bounds != b->max_depth_bounds ||
++            a->depth_bias.constant_factor != b->depth_bias.constant_factor ||
++            a->depth_bias.clamp != b->depth_bias.clamp ||
++            a->depth_bias.slope_factor != b->depth_bias.slope_factor ||
++            memcmp(a->blend_constants, b->blend_constants, sizeof(a->blend_constants)) != 0 ||
++            a->fragment_shading_rate.fragment_size.width != b->fragment_shading_rate.fragment_size.width ||
++            a->fragment_shading_rate.fragment_size.height != b->fragment_shading_rate.fragment_size.height ||
++            memcmp(a->fragment_shading_rate.combiner_ops, b->fragment_shading_rate.combiner_ops,
++                    sizeof(a->fragment_shading_rate.combiner_ops)) != 0)
++        return false;
++
++    vp_cnt = a->multiple_viewports ? ARRAY_SIZE(a->viewports) : 1u;
++    if (memcmp(a->viewports, b->viewports, vp_cnt * sizeof(a->viewports[0])) != 0 ||
++            memcmp(a->scissors, b->scissors, vp_cnt * sizeof(a->scissors[0])) != 0)
++        return false;
++
++    return true;
++}
++
++static uint32_t vkd3d_dynamic_state_diff_vbos(
++        const struct vkd3d_dynamic_state *a,
++        const struct vkd3d_dynamic_state *b)
++{
++    uint32_t mask = 0;
++    unsigned int s;
++
++    for (s = 0; s < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; s++)
++    {
++        if (a->vertex_buffers[s] != b->vertex_buffers[s] ||
++                a->vertex_offsets[s] != b->vertex_offsets[s] ||
++                a->vertex_sizes[s] != b->vertex_sizes[s] ||
++                a->vertex_strides[s] != b->vertex_strides[s])
++            mask |= 1u << s;
++    }
++    return mask;
++}
++
+ static HRESULT d3d12_command_signature_allocate_stream_memory_for_list(
+         struct d3d12_command_list *list,
+         struct d3d12_command_signature *signature,
+@@ -18696,11 +18774,7 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
+     d3d12_command_list_debug_mark_end_region(list);
+ 
+     d3d12_command_list_clear_signature_state(list, signature);
+-
+-    /* Spec mentions that all state related to the bind point is undefined after this, so
+-     * invalidate all state. Unclear exactly which state is invalidated though ...
+-     * Treat it as a meta shader. We need to nuke all state after running execute generated commands. */
+-    d3d12_command_list_invalidate_all_state(list);
++    d3d12_command_list_invalidate_dgc_state(list, signature);
+ 
+     if (restart_predication)
+     {
+@@ -18742,10 +18816,13 @@ void d3d12_command_list_flush_dgc_batch(struct d3d12_command_list *list)
+ 
+         for (i = 0; i < list->dgc_batch.draws_count; i++)
+         {
++            uint32_t live_active_flags = list->dynamic_state.active_flags;
++            uint32_t live_dirty_vbos = list->dynamic_state.dirty_vbos;
++            VkPipeline live_cb_pipe = list->command_buffer_pipeline;
++            struct vkd3d_index_buffer live_ibo = list->index_buffer;
+             enum vkd3d_dgc_mode dgc_mode;
+             draw = &list->dgc_batch.draws[i];
+ 
+-            /* Lots of weird state stuff to consider, so take the common path until proven necessary to make it faster. */
+             d3d12_command_list_SetPipelineState(
+                     &list->ID3D12GraphicsCommandList_iface,
+                     &draw->state->ID3D12PipelineState_iface);
+@@ -18753,7 +18830,33 @@ void d3d12_command_list_flush_dgc_batch(struct d3d12_command_list *list)
+             list->graphics_bindings = draw->graphics_bindings;
+             list->dynamic_state = draw->dynamic_state;
+             list->index_buffer = draw->index_buffer;
+-            d3d12_command_list_invalidate_all_state(list);
++
++            if (i > 0 && vkd3d_dynamic_state_non_vbo_equal(
++                    &list->dgc_batch.draws[i - 1].dynamic_state, &draw->dynamic_state))
++            {
++                uint32_t vbo_diff = live_dirty_vbos | vkd3d_dynamic_state_diff_vbos(
++                        &list->dgc_batch.draws[i - 1].dynamic_state, &draw->dynamic_state);
++                list->current_pipeline = VK_NULL_HANDLE;
++                list->command_buffer_pipeline = live_cb_pipe;
++                list->dynamic_state.active_flags = live_active_flags;
++                list->dynamic_state.dirty_vbos = vbo_diff;
++                list->dynamic_state.dirty_flags = vbo_diff ? VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE : 0;
++                d3d12_command_list_invalidate_root_parameters(list, &list->graphics_bindings, true, NULL);
++                if (!live_ibo.is_dirty &&
++                        draw->index_buffer.buffer == live_ibo.buffer &&
++                        draw->index_buffer.offset == live_ibo.offset &&
++                        draw->index_buffer.size == live_ibo.size &&
++                        draw->index_buffer.vk_type == live_ibo.vk_type)
++                    list->index_buffer.is_dirty = false;
++                else
++                    list->index_buffer.is_dirty = true;
++            }
++            else
++            {
++                d3d12_command_list_invalidate_current_pipeline(list, true);
++                d3d12_command_list_invalidate_root_parameters(list, &list->graphics_bindings, true, NULL);
++                list->index_buffer.is_dirty = true;
++            }
+ 
+             if (iter == 0 && num_iter == 2)
+             {
+@@ -18814,12 +18917,14 @@ void d3d12_command_list_flush_dgc_batch(struct d3d12_command_list *list)
+ 
+     list->dgc_batch.draws_count = 0;
+ 
+-    /* Restore state. */
++    /* Restore graphics state (DGC batch only defers graphics draws; compute_bindings were untouched). */
+     list->graphics_bindings = graphics_bindings;
+     list->dynamic_state = dynamic_state;
+     list->index_buffer = index_buffer;
+ 
+-    d3d12_command_list_invalidate_all_state(list);
++    d3d12_command_list_invalidate_current_pipeline(list, true);
++    d3d12_command_list_invalidate_root_parameters(list, &list->graphics_bindings, true, NULL);
++    list->index_buffer.is_dirty = true;
+ 
+     d3d12_command_list_SetPipelineState(
+             &list->ID3D12GraphicsCommandList_iface,
+@@ -24669,9 +24774,12 @@ static bool d3d12_command_queue_needs_cpu_waits(struct d3d12_command_queue *comm
+     bool ret = false;
+     unsigned int i;
+ 
+-    if (VKD3D_CONFIG_FLAG_IS_SET(NO_STAGGERED_SUBMIT))
+-        return false;
+-
++    /* Always keep CPU fence-wait resolution active whenever 2+ virtual D3D12 queues
++     * share a single underlying VkQueue (command_queue_count > 1), even when
++     * NO_STAGGERED_SUBMIT is set: otherwise a GPU-side vkQueueSubmit2 semaphore wait
++     * queued before a sibling virtual queue submits its signal self-deadlocks the FIFO
++     * hardware channel (NVRM Xid 109). When each virtual queue owns its own VkQueue
++     * (command_queue_count == 1), the check below exits immediately with zero overhead. */
+     pthread_mutex_lock(&command_queue->vkd3d_queue->command_queue_mutex);
+ 
+     if (command_queue->vkd3d_queue->command_queue_count == 1)
+@@ -25267,6 +25375,37 @@ static void d3d12_command_queue_defer_release_resource(struct d3d12_command_queu
+         ERR("Failed to enqueue timeline semaphore, hr #%x.\n", (int)hr);
+ }
+ 
++struct vkd3d_waiting_fence_defer_release_heap_info
++{
++    struct d3d12_heap *heap;
++};
++
++static void vkd3d_waiting_fence_release_heap(struct vkd3d_fence_worker *worker,
++        void *userdata, bool complete)
++{
++    struct vkd3d_waiting_fence_defer_release_heap_info *info = userdata;
++    d3d12_heap_decref(info->heap);
++}
++
++static void d3d12_command_queue_defer_release_heap(struct d3d12_command_queue *command_queue,
++                                                   struct d3d12_heap *heap)
++{
++    struct vkd3d_waiting_fence_defer_release_heap_info *release_info;
++    struct vkd3d_fence_wait_info fence_info;
++    HRESULT hr;
++
++    memset(&fence_info, 0, sizeof(fence_info));
++    fence_info.vk_semaphore = command_queue->vkd3d_queue->submission_timeline;
++    fence_info.vk_semaphore_value = command_queue->last_submission_timeline_value;
++
++    release_info = vkd3d_waiting_fence_set_callback(&fence_info,
++            &vkd3d_waiting_fence_release_heap, sizeof(*release_info));
++    release_info->heap = heap;
++
++    if (FAILED(hr = vkd3d_enqueue_timeline_semaphore(&command_queue->fence_worker, &fence_info, NULL)))
++        ERR("Failed to enqueue timeline semaphore, hr #%x.\n", (int)hr);
++}
++
+ #define VKD3D_COMMAND_QUEUE_NUM_TRANSITION_BUFFERS 16
+ struct d3d12_command_queue_transition_pool
+ {
+@@ -26686,6 +26825,10 @@ static void *d3d12_command_queue_submission_worker_main(void *userdata)
+             d3d12_command_queue_defer_release_resource(queue, submission.resource);
+             break;
+ 
++        case VKD3D_SUBMISSION_HEAP_RETAIN:
++            d3d12_command_queue_defer_release_heap(queue, submission.heap);
++            break;
++
+         default:
+             ERR("Unrecognized submission type %u.\n", submission.type);
+             break;
 diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
-index 53da50d..3ae3833 100644
+index 53da50d..183f691 100644
 --- a/libs/vkd3d/device.c
 +++ b/libs/vkd3d/device.c
-@@ -9312,9 +9312,11 @@ uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device,
+@@ -3039,11 +3039,15 @@ out_destroy_queues:
+ }
+ 
+ #define VKD3D_MAX_QUEUE_COUNT_PER_FAMILY (4u)
++#define VKD3D_MAX_GRAPHICS_QUEUE_COUNT   (12u)
+ 
+-/* The queue priorities list contains VKD3D_MAX_QUEUE_COUNT_PER_FAMILY + 1 priorities
++/* The queue priorities list contains VKD3D_MAX_GRAPHICS_QUEUE_COUNT + 4 priorities
+  * because it is possible for low latency to add an additional queue for out of band work
+- * submission. */
+-static float queue_priorities[] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
++ * submission across all 16 hardware graphics queues on modern GPUs (e.g. Blackwell GB205). */
++static float queue_priorities[] = {
++    1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
++    1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
++};
+ 
+ static uint32_t vkd3d_find_queue(unsigned int count, const VkQueueFamilyProperties *properties,
+         VkQueueFlags mask, VkQueueFlags flags)
+@@ -3170,7 +3174,8 @@ static HRESULT vkd3d_select_queues(const struct d3d12_device *device,
+         queue_info->pNext = NULL;
+         queue_info->flags = 0;
+         queue_info->queueFamilyIndex = info->family_index[i];
+-        queue_info->queueCount = min(info->vk_properties[i].queueCount, VKD3D_MAX_QUEUE_COUNT_PER_FAMILY);
++        queue_info->queueCount = min(info->vk_properties[i].queueCount,
++                i == VKD3D_QUEUE_FAMILY_GRAPHICS ? VKD3D_MAX_GRAPHICS_QUEUE_COUNT : VKD3D_MAX_QUEUE_COUNT_PER_FAMILY);
+         queue_info->pQueuePriorities = queue_priorities;
+ 
+         if (single_queue)
+@@ -9312,9 +9317,11 @@ uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device,
      switch (heap_type)
      {
          case D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV:
@@ -17,7 +287,7 @@ index 53da50d..3ae3833 100644
              {
                  VkDeviceSize useable_size =
                      device->device_info.descriptor_heap_properties.maxResourceHeapSize -
-@@ -9328,8 +9330,8 @@ uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device,
+@@ -9328,8 +9335,8 @@ uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device,
                  /* Meta reservation. */
                  useable_size -= VKD3D_DESCRIPTOR_HEAP_META_DESCRIPTOR_COUNT * device->bindless_state.cbv_srv_uav_size;
  
@@ -28,3 +298,183 @@ index 53da50d..3ae3833 100644
                  assert(count >= VKD3D_MIN_VIEW_DESCRIPTOR_COUNT);
                  return count;
              }
+diff --git a/libs/vkd3d/heap.c b/libs/vkd3d/heap.c
+index 341e3e5..a107f85 100644
+--- a/libs/vkd3d/heap.c
++++ b/libs/vkd3d/heap.c
+@@ -110,6 +110,8 @@ static ULONG STDMETHODCALLTYPE d3d12_heap_Release(d3d12_heap_iface *iface)
+         struct d3d12_device *device = heap->device;
+ 
+         d3d_destruction_notifier_notify(&heap->destruction_notifier);
++        if (VKD3D_CONFIG_FLAG_IS_SET(DEFER_RESOURCE_DESTRUCTION))
++            d3d12_device_add_queue_timeline_deferred_heap_decref(device, heap);
+         d3d12_heap_decref(heap);
+         d3d12_device_release(device);
+     }
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index b95ca81..1174de8 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -2366,6 +2366,62 @@ static void d3d12_device_add_queue_timeline_deferred_decref(struct d3d12_device
+     }
+ }
+ 
++void d3d12_device_add_queue_timeline_deferred_heap_decref(struct d3d12_device *device, struct d3d12_heap *heap)
++{
++    struct vkd3d_queue_family_info *queue_family;
++    unsigned int i, j, family_index;
++    struct vkd3d_queue *vk_queue;
++    uint64_t last_observed;
++
++    for (family_index = 0; family_index < ARRAY_SIZE(device->queue_families); family_index++)
++    {
++        queue_family = device->queue_families[family_index];
++        if (!queue_family)
++            continue;
++
++        for (i = 0; i < family_index; i++)
++            if (device->queue_families[i] == queue_family)
++                break;
++
++        if (i < family_index)
++            continue;
++
++        for (i = 0; i < queue_family->queue_count; i++)
++        {
++            vk_queue = queue_family->queues[i];
++
++            last_observed = vkd3d_atomic_uint64_load_explicit(&vk_queue->cpu_observed_timeline_value, vkd3d_memory_order_acquire);
++
++            pthread_mutex_lock(&vk_queue->command_queue_mutex);
++            for (j = 0; j < vk_queue->command_queue_count; j++)
++            {
++                struct d3d12_command_queue *queue = vk_queue->command_queues[j];
++                struct d3d12_command_queue_submission sub;
++                uint32_t inflight;
++                bool idle_queue;
++
++                inflight = vkd3d_atomic_uint32_load_explicit(&queue->inflight_submissions, vkd3d_memory_order_acquire);
++                idle_queue = inflight == 0;
++
++                pthread_mutex_lock(&queue->queue_lock);
++
++                if (idle_queue)
++                    idle_queue = queue->last_submission_timeline_value <= last_observed;
++
++                if (!idle_queue)
++                {
++                    d3d12_heap_incref(heap);
++                    sub.type = VKD3D_SUBMISSION_HEAP_RETAIN;
++                    sub.heap = heap;
++                    d3d12_command_queue_add_submission_locked(queue, &sub);
++                }
++                pthread_mutex_unlock(&queue->queue_lock);
++            }
++            pthread_mutex_unlock(&vk_queue->command_queue_mutex);
++        }
++    }
++}
++
+ static bool d3d12_resource_is_gpu_idle(struct d3d12_resource *resource)
+ {
+     if ((resource->flags & VKD3D_RESOURCE_ALLOCATION) && resource->mem.device_allocation.vk_memory &&
+diff --git a/libs/vkd3d/va_map.c b/libs/vkd3d/va_map.c
+index 0edd6e7..9009244 100644
+--- a/libs/vkd3d/va_map.c
++++ b/libs/vkd3d/va_map.c
+@@ -141,13 +141,13 @@ void vkd3d_va_map_insert(struct vkd3d_va_map *va_map, struct vkd3d_unique_resour
+ 
+             if (block_va < min_va)
+             {
+-                vkd3d_atomic_uint64_store_explicit(&block->r.va, min_va, vkd3d_memory_order_relaxed);
+-                vkd3d_atomic_ptr_store_explicit(&block->r.resource, resource, vkd3d_memory_order_relaxed);
++                vkd3d_atomic_ptr_store_explicit(&block->r.resource, resource, vkd3d_memory_order_release);
++                vkd3d_atomic_uint64_store_explicit(&block->r.va, min_va, vkd3d_memory_order_release);
+             }
+             else
+             {
+-                vkd3d_atomic_uint64_store_explicit(&block->l.va, max_va, vkd3d_memory_order_relaxed);
+-                vkd3d_atomic_ptr_store_explicit(&block->l.resource, resource, vkd3d_memory_order_relaxed);
++                vkd3d_atomic_ptr_store_explicit(&block->l.resource, resource, vkd3d_memory_order_release);
++                vkd3d_atomic_uint64_store_explicit(&block->l.va, max_va, vkd3d_memory_order_release);
+             }
+ 
+             block_va += VKD3D_VA_BLOCK_SIZE;
+@@ -189,15 +189,15 @@ void vkd3d_va_map_remove(struct vkd3d_va_map *va_map, const struct vkd3d_unique_
+         {
+             block = vkd3d_va_map_get_block(va_map, block_va);
+ 
+-            if (vkd3d_atomic_ptr_load_explicit(&block->l.resource, vkd3d_memory_order_relaxed) == resource)
++            if (vkd3d_atomic_ptr_load_explicit(&block->l.resource, vkd3d_memory_order_acquire) == resource)
+             {
+-                vkd3d_atomic_uint64_store_explicit(&block->l.va, 0, vkd3d_memory_order_relaxed);
+-                vkd3d_atomic_ptr_store_explicit(&block->l.resource, NULL, vkd3d_memory_order_relaxed);
++                vkd3d_atomic_uint64_store_explicit(&block->l.va, 0, vkd3d_memory_order_release);
++                vkd3d_atomic_ptr_store_explicit(&block->l.resource, NULL, vkd3d_memory_order_release);
+             }
+-            else if (vkd3d_atomic_ptr_load_explicit(&block->r.resource, vkd3d_memory_order_relaxed) == resource)
++            else if (vkd3d_atomic_ptr_load_explicit(&block->r.resource, vkd3d_memory_order_acquire) == resource)
+             {
+-                vkd3d_atomic_uint64_store_explicit(&block->r.va, 0, vkd3d_memory_order_relaxed);
+-                vkd3d_atomic_ptr_store_explicit(&block->r.resource, NULL, vkd3d_memory_order_relaxed);
++                vkd3d_atomic_uint64_store_explicit(&block->r.va, 0, vkd3d_memory_order_release);
++                vkd3d_atomic_ptr_store_explicit(&block->r.resource, NULL, vkd3d_memory_order_release);
+             }
+ 
+             block_va += VKD3D_VA_BLOCK_SIZE;
+@@ -226,10 +226,15 @@ static struct vkd3d_unique_resource *vkd3d_va_map_deref_mutable(struct vkd3d_va_
+ 
+     if (block)
+     {
+-        if (va < vkd3d_atomic_uint64_load_explicit(&block->l.va, vkd3d_memory_order_relaxed))
+-            resource = vkd3d_atomic_ptr_load_explicit(&block->l.resource, vkd3d_memory_order_relaxed);
+-        else if (va >= vkd3d_atomic_uint64_load_explicit(&block->r.va, vkd3d_memory_order_relaxed))
+-            resource = vkd3d_atomic_ptr_load_explicit(&block->r.resource, vkd3d_memory_order_relaxed);
++        VkDeviceAddress l_va = vkd3d_atomic_uint64_load_explicit(&block->l.va, vkd3d_memory_order_acquire);
++        VkDeviceAddress r_va;
++        if (va < l_va)
++            resource = vkd3d_atomic_ptr_load_explicit(&block->l.resource, vkd3d_memory_order_acquire);
++        else if ((r_va = vkd3d_atomic_uint64_load_explicit(&block->r.va, vkd3d_memory_order_acquire)) != 0 && va >= r_va)
++            resource = vkd3d_atomic_ptr_load_explicit(&block->r.resource, vkd3d_memory_order_acquire);
++
++        if (resource && (va < resource->va || va >= resource->va + resource->size))
++            resource = NULL;
+     }
+ 
+     if (!resource)
+@@ -281,7 +286,7 @@ void vkd3d_va_map_try_read_rtas(struct vkd3d_va_map *va_map,
+ 
+     *acceleration_structure = view->vk_acceleration_structure;
+     *rtas_kind = (enum vkd3d_rtas_kind)
+-        vkd3d_atomic_uint32_load_explicit(&view->info.buffer.rtas_kind, vkd3d_memory_order_relaxed);
++        vkd3d_atomic_uint32_load_explicit(&view->info.buffer.rtas_kind, vkd3d_memory_order_acquire);
+ }
+ 
+ const char *vkd3d_get_rtas_kind_string(enum vkd3d_rtas_kind rtas_kind)
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 058cad1..0c905c7 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -3776,7 +3776,8 @@ enum vkd3d_submission_type
+     VKD3D_SUBMISSION_STOP,
+     VKD3D_SUBMISSION_QUEUE_USING_CALLBACK,
+     VKD3D_SUBMISSION_DRAIN,
+-    VKD3D_SUBMISSION_RESOURCE_RETAIN
++    VKD3D_SUBMISSION_RESOURCE_RETAIN,
++    VKD3D_SUBMISSION_HEAP_RETAIN
+ };
+ 
+ enum vkd3d_sparse_memory_bind_mode
+@@ -3863,9 +3864,12 @@ struct d3d12_command_queue_submission
+         struct d3d12_command_queue_submission_bind_sparse bind_sparse;
+         struct d3d12_command_queue_submission_callback callback;
+         struct d3d12_resource *resource;
++        struct d3d12_heap *heap;
+     };
+ };
+ 
++void d3d12_device_add_queue_timeline_deferred_heap_decref(struct d3d12_device *device, struct d3d12_heap *heap);
++
+ struct vkd3d_timeline_semaphore
+ {
+     VkSemaphore vk_semaphore;

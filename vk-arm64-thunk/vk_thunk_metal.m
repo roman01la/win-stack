@@ -1162,6 +1162,8 @@ void nvk_thunk_metal_blit_and_present_flags(struct nvk_thunk_metal_ctx *ctx,
    bool guest_fg_supported = (wsi_flags & NVK_WSI_FLAG_GUEST_FG_SUPPORTED) != 0 || guest_fg_active;
    bool dlss_sr_active = (wsi_flags & NVK_WSI_FLAG_DLSS_SR_ACTIVE) != 0;
    bool is_helper = (wsi_flags & NVK_WSI_FLAG_HELPER_APP) != 0 || width < 640U || height < 360U;
+   if (is_helper)
+      want_dump = false;
 
    if (ctx->cas_auto)
       ctx->mfx_cas_strength = dlss_sr_active ? 0.25f : 0.45f;

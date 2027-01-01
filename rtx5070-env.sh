@@ -43,7 +43,7 @@ export DXVK_NVAPI_GPU_ARCH="${DXVK_NVAPI_GPU_ARCH:-GB200}"
 export DXVK_NVAPI_D3D12_NV_SHADER_EXTN="${DXVK_NVAPI_D3D12_NV_SHADER_EXTN:-1}"
 
 export WINEDEBUG="${WINEDEBUG:--all}"
-export VKD3D_DEBUG="${VKD3D_DEBUG:-none}"
+export VKD3D_DEBUG="${VKD3D_DEBUG:-err}"
 export DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-none}"
 
 # Prevent UE5's small D3D12_HEAP_TYPE_GPU_UPLOAD allocation from disabling
@@ -51,9 +51,22 @@ export DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-none}"
 if [[ ",${VKD3D_CONFIG:-}," != *",no_gpu_upload_heap,"* && ",${VKD3D_CONFIG:-}," != *",gpu_upload_heap,"* ]]; then
     export VKD3D_CONFIG="${VKD3D_CONFIG:+${VKD3D_CONFIG},}no_gpu_upload_heap"
 fi
-# Avoid per-command-buffer vkWaitSemaphores stalls when DIRECT and COMPUTE share queue family 0.
+# Avoid per-command-buffer vkWaitSemaphores stalls and mid-ExecuteCommandLists splitting
+# (CPU fence-wait resolution for shared VkQueues stays active automatically in vkd3d-proton).
 if [[ ",${VKD3D_CONFIG:-}," != *",no_staggered_submit,"* && ",${VKD3D_CONFIG:-}," != *",staggered_submit,"* ]]; then
     export VKD3D_CONFIG="${VKD3D_CONFIG:+${VKD3D_CONFIG},}no_staggered_submit"
+fi
+# Insert RTAS batch barrier when engines mix BLAS CREATE and PERFORM_UPDATE without explicit UAV barriers.
+if [[ ",${VKD3D_CONFIG:-}," != *",extra_rtas_sync,"* && ",${VKD3D_CONFIG:-}," != *",no_extra_rtas_sync,"* ]]; then
+    export VKD3D_CONFIG="${VKD3D_CONFIG:+${VKD3D_CONFIG},}extra_rtas_sync"
+fi
+# Retain released ID3D12Resource across active queue timelines so async scene-unload Release bursts
+# never unmap GPU page tables while in-flight RT/compute submissions are still active.
+if [[ ",${VKD3D_CONFIG:-}," != *",defer_resource_destruction,"* && ",${VKD3D_CONFIG:-}," != *",no_defer_resource_destruction,"* ]]; then
+    export VKD3D_CONFIG="${VKD3D_CONFIG:+${VKD3D_CONFIG},}defer_resource_destruction"
+fi
+if [[ ",${VKD3D_CONFIG:-}," != *",rtas_allow_blas_rebuild_sizes,"* && ",${VKD3D_CONFIG:-}," != *",no_rtas_allow_blas_rebuild_sizes,"* ]]; then
+    export VKD3D_CONFIG="${VKD3D_CONFIG:+${VKD3D_CONFIG},}rtas_allow_blas_rebuild_sizes"
 fi
 
 export ROSETTA_ADVERTISE_AVX=1

@@ -658,6 +658,9 @@ struct d3d12_w_cl_root_batch_hdr { uint64_t cl; uint32_t count, _pad; };
 #define D3D12_GFX_PACK_HAS_IB        (1U << 5)
 #define D3D12_GFX_PACK_NULL_IB       (1U << 6)
 #define D3D12_GFX_PACK_HAS_STENCIL   (1U << 7)
+#define D3D12_GFX_PACK_HAS_DBOUNDS   (1U << 8)
+#define D3D12_GFX_PACK_HAS_VP1       (1U << 9)
+#define D3D12_GFX_PACK_HAS_SC1       (1U << 10)
 #define D3D12_GFX_PACK_MAX_VBS       16U
 
 struct d3d12_w_cl_gfx_pack_hdr {
@@ -943,8 +946,8 @@ struct d3d12_w_create_srv_batch {
 #define D3D12_DESC_SUB_UAV          3U
 #define D3D12_DESC_SUB_COPY_SPAN    4U
 
-#define D3D12_DESC_STREAM_MAX_OPS   256U
-#define D3D12_DESC_STREAM_MAX_BYTES 16384U
+#define D3D12_DESC_STREAM_MAX_OPS   1024U
+#define D3D12_DESC_STREAM_MAX_BYTES 65536U
 
 struct d3d12_w_desc_stream_hdr {
    uint64_t dev_handle;
