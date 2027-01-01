@@ -657,7 +657,7 @@ static NTSTATUS uop_ring_write(void *raw) {
 
 static NTSTATUS uop_ring_batch(void *raw) {
    struct d3d12_uop_ring_batch_args *a = (struct d3d12_uop_ring_batch_args *)raw;
-   if (g_st.sync_mode == 1 || g_st.sync_mode == 8) {
+   if (g_st.sync_mode == 1 || g_st.sync_mode == 8 || !g_st.ring_slab) {
       if (a->batch_len == 0) { a->status = 0; return STATUS_SUCCESS; }
       const uint8_t *buf = (const uint8_t *)(uintptr_t)a->batch_ptr;
       pthread_mutex_lock(&g_st.sync_lock);

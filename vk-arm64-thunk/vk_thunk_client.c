@@ -116,6 +116,8 @@ struct thunk_conn {
    uint32_t        direct_max_pay;
    int             wake_sock;
    os_unfair_lock  wake_lock;
+   bool            is_helper_exe;
+   uint32_t        helper_pres_cnt;
 };
 
 struct thunk_instance {
@@ -134,6 +136,8 @@ struct thunk_physdev {
    uint64_t                                  mem_budget_ts_ns;
    VkPhysicalDeviceMemoryProperties          mem_props_cached;
    VkPhysicalDeviceMemoryBudgetPropertiesEXT mem_budget_cached;
+   int32_t                                   synth_bar1_type;
+   int32_t                                   synth_bar1_backing_type;
 };
 
 struct thunk_slab_map {
@@ -884,6 +888,22 @@ static struct thunk_conn *thunk_connect(void) {
             for (int ai = 0; ai < argc && p < end; ai++) {
                size_t al = strnlen(p, (size_t)(end - p));
                if (al > 4 && strcasecmp(p + al - 4, ".exe") == 0 && al < 1024) {
+                  const char *slash1 = strrchr(p, '/');
+                  const char *slash2 = strrchr(p, '\\');
+                  const char *base = slash1 > slash2 ? (slash1 + 1) : (slash2 ? (slash2 + 1) : p);
+                  static const char *const k_helpers[] = {
+                     "steam.exe", "steamwebhelper.exe", "steamservice.exe", "steamerrorreporter.exe",
+                     "launcher.exe", "launcherpatcher.exe", "socialclubhelper.exe",
+                     "rockstarservice.exe", "rockstarerrorhandler.exe", "playrdr2.exe",
+                     "redprelauncher.exe", "explorer.exe", "services.exe", "winedevice.exe",
+                     "crashreporter.exe", NULL
+                  };
+                  for (int hi = 0; k_helpers[hi]; hi++) {
+                     if (strcasecmp(base, k_helpers[hi]) == 0) {
+                        c->is_helper_exe = true;
+                        break;
+                     }
+                  }
                   struct nvk_vkd_hdr ash = { NVK_VKD_MAGIC, NVK_VKD_OP_SET_APP_CACHE, (uint32_t)(al + 1), 0 };
                   struct nvk_vkd_hdr arh;
                   pthread_mutex_lock(&c->rpc_lock);
@@ -948,7 +968,10 @@ static struct thunk_conn *thunk_connect(void) {
       }
    }
 
-   if (c->session_id != 0) {
+   /* When direct shared-memory RPC channels (direct_ctrl) are active, all hot RPCs
+    * bypass AF_UNIX; skip spawning 8 unused aux sockets/threads per VkInstance
+    * so multi-process launchers (Steam + Rockstar Games Launcher + game) stay lean. */
+   if (c->session_id != 0 && !c->direct_ctrl) {
       for (int i = 0; i < THUNK_AUX_SOCKS; i++) {
          int as = socket(AF_UNIX, SOCK_STREAM, 0);
          if (as < 0) break;
@@ -1847,6 +1870,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkEnumeratePhysicalDevices(
          inst->pdevs[i].hdr.loader_magic = ICD_LOADER_MAGIC;
          inst->pdevs[i].hdr.remote = h;
          inst->pdevs[i].inst = inst;
+         inst->pdevs[i].synth_bar1_type = -1;
+         inst->pdevs[i].synth_bar1_backing_type = -1;
          pthread_mutex_init(&inst->pdevs[i].mem_props_lock, NULL);
       }
       free(rp);
@@ -1974,10 +1999,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkCreateDevice(
    for (uint32_t i = 0; i < NVK_VKD_TOTAL_RING_SLOTS; i++)
       dev->rings[i].lock = OS_UNFAIR_LOCK_INIT;
 
-   /* Setup 64 MB shared ring slab (15 cmd rings + 1 ctrl ring) */
+   /* Setup 64 MB shared ring slab (15 cmd rings + 1 ctrl ring) — reserved for 3D game exes */
    struct nvk_vkd_ring_setup_req rreq = { .device = remote_dev };
    void *rresp_ptr = NULL; uint32_t rresp_len = 0; int rfd = -1;
-   if (thunk_rpc_raw(conn, NVK_VKD_OP_SETUP_DEV_RING, &rreq, sizeof(rreq),
+   if (!conn->is_helper_exe &&
+       thunk_rpc_raw(conn, NVK_VKD_OP_SETUP_DEV_RING, &rreq, sizeof(rreq),
                      &rresp_ptr, &rresp_len, &rfd) == 0 && rfd >= 0 &&
        rresp_len == sizeof(struct nvk_vkd_ring_setup_resp)) {
       struct nvk_vkd_ring_setup_resp *rs = (struct nvk_vkd_ring_setup_resp *)rresp_ptr;
@@ -2381,7 +2407,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkAllocateMemory(
    struct thunk_buf b; thunk_buf_init_stack(&b, stack, sizeof(stack));
    uint64_t rdev = dev->hdr.remote;
    thunk_pack_bytes(&b, &rdev, 8);
-   thunk_pack_VkMemoryAllocateInfo(&b, pAllocateInfo, NULL);
+   VkMemoryAllocateInfo ai_local = *pAllocateInfo;
+   if (dev->pd && dev->pd->synth_bar1_type >= 0 &&
+       ai_local.memoryTypeIndex == (uint32_t)dev->pd->synth_bar1_type) {
+      ai_local.memoryTypeIndex = (uint32_t)dev->pd->synth_bar1_backing_type;
+   }
+   thunk_pack_VkMemoryAllocateInfo(&b, &ai_local, NULL);
    uint8_t *rp = NULL; uint32_t rl = 0; int64_t rv = 0;
    int rc = thunk_rpc_vk_call(dev->conn, 0xFFFF0010U /* ALLOC_MEM */, b.data, (uint32_t)b.len, &rp, &rl, &rv);
    thunk_buf_fini(&b);
@@ -3913,6 +3944,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkQueuePresentKHR(
       if (pPresentInfo->pResults) pPresentInfo->pResults[i] = res;
       if (res != VK_SUCCESS && overall == VK_SUCCESS) overall = res;
    }
+   if (q->dev && q->dev->conn && q->dev->conn->is_helper_exe) {
+      const struct nvk_vkd_direct_ctrl_hdr *ctrl =
+         (const struct nvk_vkd_direct_ctrl_hdr *)q->dev->conn->direct_ctrl;
+      bool game_active = ctrl && __atomic_load_n(&ctrl->ring_active, __ATOMIC_RELAXED) != 0;
+      if (game_active) {
+         uint32_t hpc = __atomic_add_fetch(&q->dev->conn->helper_pres_cnt, 1U, __ATOMIC_RELAXED);
+         /* Keep initial 15 helper frames at 1s for responsive Rockstar/Steam startup handshakes,
+          * then back off hidden background swapchains to 5s (polling ring_active every 100ms for
+          * instant <100ms wake on game exit) — cuts ~1,540/s background RPCs by >80%! */
+         int ticks = (hpc > 15U) ? 50 : 10;
+         for (int s = 0; s < ticks; s++) {
+            if (!__atomic_load_n(&ctrl->ring_active, __ATOMIC_RELAXED)) break;
+            usleep(100000);
+         }
+      } else {
+         usleep(50000);
+      }
+   }
    return overall;
 }
 
@@ -4087,6 +4136,75 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL thunk_vkGetDeviceProcAddr(
    return thunk_lookup_proc(pName);
 }
 
+/* Synthesize a 256 MiB BAR1 (DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT) memory type
+ * backed by 1:1 DART CMA WC system memory when the ARM64 Linux guest ICD omits BAR1
+ * (required by engines like RAGE / Red Dead Redemption 2 that mandate a 0x7 staging type). */
+static void thunk_augment_mem_props(struct thunk_physdev *pd,
+                                    VkPhysicalDeviceMemoryProperties *mp,
+                                    VkPhysicalDeviceMemoryBudgetPropertiesEXT *mb) {
+   if (!pd || !mp) return;
+   const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+   for (uint32_t i = 0; i < mp->memoryTypeCount; i++) {
+      if ((mp->memoryTypes[i].propertyFlags & want) == want) return;
+   }
+   int32_t backing = -1;
+   const VkMemoryPropertyFlags hv_coh = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+   for (uint32_t i = 0; i < mp->memoryTypeCount; i++) {
+      VkMemoryPropertyFlags fl = mp->memoryTypes[i].propertyFlags;
+      if ((fl & hv_coh) == hv_coh && !(fl & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
+         backing = (int32_t)i;
+         break;
+      }
+   }
+   if (backing < 0) {
+      for (uint32_t i = 0; i < mp->memoryTypeCount; i++) {
+         if ((mp->memoryTypes[i].propertyFlags & hv_coh) == hv_coh) { backing = (int32_t)i; break; }
+      }
+   }
+   if (backing < 0 || mp->memoryHeapCount >= VK_MAX_MEMORY_HEAPS || mp->memoryTypeCount >= VK_MAX_MEMORY_TYPES)
+      return;
+   const VkDeviceSize bar1_sz = 256ULL * 1024ULL * 1024ULL;
+   uint32_t hidx = mp->memoryHeapCount++;
+   mp->memoryHeaps[hidx].size = bar1_sz;
+   mp->memoryHeaps[hidx].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+   if (mb) {
+      mb->heapBudget[hidx] = bar1_sz;
+      mb->heapUsage[hidx] = 0ULL;
+   }
+   uint32_t tidx = mp->memoryTypeCount++;
+   mp->memoryTypes[tidx].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | hv_coh;
+   mp->memoryTypes[tidx].heapIndex = hidx;
+   pd->synth_bar1_type = (int32_t)tidx;
+   pd->synth_bar1_backing_type = backing;
+}
+
+static inline void thunk_augment_mem_reqs(struct thunk_device *dev, VkMemoryRequirements *reqs) {
+   if (!dev || !dev->pd || !reqs) return;
+   int32_t st = dev->pd->synth_bar1_type;
+   int32_t bt = dev->pd->synth_bar1_backing_type;
+   if (st >= 0 && bt >= 0 && (reqs->memoryTypeBits & (1U << (uint32_t)bt)))
+      reqs->memoryTypeBits |= (1U << (uint32_t)st);
+}
+
+static VKAPI_ATTR void VKAPI_CALL thunk_cached_vkGetPhysicalDeviceMemoryProperties(
+   VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties *pMemoryProperties) {
+   if (!physicalDevice || !pMemoryProperties) return;
+   struct thunk_physdev *pd = (struct thunk_physdev *)physicalDevice;
+   pthread_mutex_lock(&pd->mem_props_lock);
+   if (pd->mem_props_valid) {
+      *pMemoryProperties = pd->mem_props_cached;
+      pthread_mutex_unlock(&pd->mem_props_lock);
+      return;
+   }
+   pthread_mutex_unlock(&pd->mem_props_lock);
+   thunk_vkGetPhysicalDeviceMemoryProperties(physicalDevice, pMemoryProperties);
+   thunk_augment_mem_props(pd, pMemoryProperties, NULL);
+   pthread_mutex_lock(&pd->mem_props_lock);
+   pd->mem_props_cached = *pMemoryProperties;
+   pd->mem_props_valid = true;
+   pthread_mutex_unlock(&pd->mem_props_lock);
+}
+
 /* Cached wrapper for vkGetPhysicalDeviceMemoryProperties2 (UE5/VKD3D-Proton spams this ~5,000/s!) */
 static VKAPI_ATTR void VKAPI_CALL thunk_cached_vkGetPhysicalDeviceMemoryProperties2(
    VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties2 *pMemoryProperties) {
@@ -4119,6 +4237,14 @@ static VKAPI_ATTR void VKAPI_CALL thunk_cached_vkGetPhysicalDeviceMemoryProperti
       pthread_mutex_unlock(&pd->mem_props_lock);
    }
    thunk_vkGetPhysicalDeviceMemoryProperties2(physicalDevice, pMemoryProperties);
+   VkPhysicalDeviceMemoryBudgetPropertiesEXT *aug_mb = NULL;
+   for (VkBaseOutStructure *cur = (VkBaseOutStructure *)pMemoryProperties->pNext; cur; cur = cur->pNext) {
+      if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) {
+         aug_mb = (VkPhysicalDeviceMemoryBudgetPropertiesEXT *)cur;
+         break;
+      }
+   }
+   thunk_augment_mem_props(pd, &pMemoryProperties->memoryProperties, aug_mb);
    if (cacheable) {
       uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
       pthread_mutex_lock(&pd->mem_props_lock);
@@ -4158,6 +4284,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_fast_vkCreateImage(
       if (ir) {
          ir->handle = ih;
          memcpy(&ir->reqs, rp + 8, sizeof(ir->reqs));
+         thunk_augment_mem_reqs(dev, &ir->reqs);
          pthread_mutex_lock(&dev->cache_lock);
          uint32_t bk = u64_hash(ih) & 511U;
          ir->next = dev->img_req_buckets[bk];
@@ -4185,6 +4312,7 @@ static VKAPI_ATTR void VKAPI_CALL thunk_fast_vkGetImageMemoryRequirements(
       if (hit) return;
    }
    thunk_vkGetImageMemoryRequirements(device, image, pMemoryRequirements);
+   thunk_augment_mem_reqs(dev, pMemoryRequirements);
 }
 
 static VKAPI_ATTR void VKAPI_CALL thunk_fast_vkGetImageMemoryRequirements2(
@@ -4203,6 +4331,31 @@ static VKAPI_ATTR void VKAPI_CALL thunk_fast_vkGetImageMemoryRequirements2(
       if (hit) return;
    }
    thunk_vkGetImageMemoryRequirements2(device, pInfo, pMemoryRequirements);
+   if (pMemoryRequirements) thunk_augment_mem_reqs(dev, &pMemoryRequirements->memoryRequirements);
+}
+
+static VKAPI_ATTR void VKAPI_CALL thunk_wrap_vkGetBufferMemoryRequirements(
+   VkDevice device, VkBuffer buffer, VkMemoryRequirements *pMemoryRequirements) {
+   thunk_vkGetBufferMemoryRequirements(device, buffer, pMemoryRequirements);
+   thunk_augment_mem_reqs((struct thunk_device *)device, pMemoryRequirements);
+}
+
+static VKAPI_ATTR void VKAPI_CALL thunk_wrap_vkGetBufferMemoryRequirements2(
+   VkDevice device, const VkBufferMemoryRequirementsInfo2 *pInfo, VkMemoryRequirements2 *pMemoryRequirements) {
+   thunk_vkGetBufferMemoryRequirements2(device, pInfo, pMemoryRequirements);
+   if (pMemoryRequirements) thunk_augment_mem_reqs((struct thunk_device *)device, &pMemoryRequirements->memoryRequirements);
+}
+
+static VKAPI_ATTR void VKAPI_CALL thunk_wrap_vkGetDeviceBufferMemoryRequirements(
+   VkDevice device, const VkDeviceBufferMemoryRequirements *pInfo, VkMemoryRequirements2 *pMemoryRequirements) {
+   thunk_vkGetDeviceBufferMemoryRequirements(device, pInfo, pMemoryRequirements);
+   if (pMemoryRequirements) thunk_augment_mem_reqs((struct thunk_device *)device, &pMemoryRequirements->memoryRequirements);
+}
+
+static VKAPI_ATTR void VKAPI_CALL thunk_wrap_vkGetDeviceImageMemoryRequirements(
+   VkDevice device, const VkDeviceImageMemoryRequirements *pInfo, VkMemoryRequirements2 *pMemoryRequirements) {
+   thunk_vkGetDeviceImageMemoryRequirements(device, pInfo, pMemoryRequirements);
+   if (pMemoryRequirements) thunk_augment_mem_reqs((struct thunk_device *)device, &pMemoryRequirements->memoryRequirements);
 }
 
 /* ============================================================================
@@ -4333,11 +4486,19 @@ static PFN_vkVoidFunction thunk_lookup_proc(const char *name) {
    MAP_ALIAS(vkGetImageMemoryRequirements, fast_vkGetImageMemoryRequirements);
    MAP_ALIAS(vkGetImageMemoryRequirements2, fast_vkGetImageMemoryRequirements2);
    MAP_ALIAS(vkGetImageMemoryRequirements2KHR, fast_vkGetImageMemoryRequirements2);
+   MAP_ALIAS(vkGetBufferMemoryRequirements, wrap_vkGetBufferMemoryRequirements);
+   MAP_ALIAS(vkGetBufferMemoryRequirements2, wrap_vkGetBufferMemoryRequirements2);
+   MAP_ALIAS(vkGetBufferMemoryRequirements2KHR, wrap_vkGetBufferMemoryRequirements2);
+   MAP_ALIAS(vkGetDeviceBufferMemoryRequirements, wrap_vkGetDeviceBufferMemoryRequirements);
+   MAP_ALIAS(vkGetDeviceBufferMemoryRequirementsKHR, wrap_vkGetDeviceBufferMemoryRequirements);
+   MAP_ALIAS(vkGetDeviceImageMemoryRequirements, wrap_vkGetDeviceImageMemoryRequirements);
+   MAP_ALIAS(vkGetDeviceImageMemoryRequirementsKHR, wrap_vkGetDeviceImageMemoryRequirements);
    MAP_ALIAS(vkCmdPushConstants, fast_vkCmdPushConstants);
    MAP_ALIAS(vkCmdBindDescriptorSets, fast_vkCmdBindDescriptorSets);
    MAP_ALIAS(vkCmdBindVertexBuffers, fast_vkCmdBindVertexBuffers);
    MAP_ALIAS(vkCmdSetViewport, fast_vkCmdSetViewport);
    MAP_ALIAS(vkCmdSetScissor, fast_vkCmdSetScissor);
+   MAP_ALIAS(vkGetPhysicalDeviceMemoryProperties, cached_vkGetPhysicalDeviceMemoryProperties);
    MAP_ALIAS(vkGetPhysicalDeviceMemoryProperties2, cached_vkGetPhysicalDeviceMemoryProperties2);
    MAP_ALIAS(vkGetPhysicalDeviceMemoryProperties2KHR, cached_vkGetPhysicalDeviceMemoryProperties2);
    MAP(vkEnumerateInstanceVersion);

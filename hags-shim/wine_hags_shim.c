@@ -355,6 +355,9 @@ typedef void    *(*pfn_nt_current_teb_t)(void);
 typedef uint32_t (*pfn_nt_yield_t)(void);
 typedef uint32_t (*pfn_nt_set_info_thread_t)(void *handle, uint32_t info_class, const void *data, uint32_t len);
 typedef uint32_t (*pfn_nt_query_info_thread_t)(void *handle, uint32_t info_class, void *data, uint32_t len, uint32_t *ret_len);
+typedef uint32_t (*pfn_nt_wait_single_t)(void *handle, uint8_t alertable, const int64_t *timeout);
+typedef uint32_t (*pfn_nt_wait_multi_t)(uint32_t count, void *const *handles, uint32_t wait_type, uint8_t alertable, const int64_t *timeout);
+typedef uint32_t (*pfn_nt_wait_alert_tid_t)(void *address, const int64_t *timeout);
 
 typedef void    *(*pfn_window_from_point_t)(int32_t x, int32_t y);
 typedef void    *(*pfn_get_foreground_window_t)(void);
@@ -369,6 +372,10 @@ static _Atomic(pfn_nt_current_teb_t)       g_orig_nt_current_teb = NULL;
 static _Atomic(pfn_nt_yield_t)             g_orig_nt_yield = NULL;
 static _Atomic(pfn_nt_set_info_thread_t)   g_orig_nt_set_info_thread = NULL;
 static _Atomic(pfn_nt_query_info_thread_t) g_orig_nt_query_info_thread = NULL;
+static _Atomic(pfn_nt_wait_single_t)       g_orig_nt_wait_single = NULL;
+static _Atomic(pfn_nt_wait_multi_t)        g_orig_nt_wait_multi = NULL;
+static _Atomic(pfn_nt_wait_alert_tid_t)    g_orig_nt_wait_alert_tid = NULL;
+static _Atomic uint32_t                    g_tid_prio_epoch = 1U;
 
 static _Atomic(pfn_get_foreground_window_t) g_orig_get_foreground_window = NULL;
 static _Atomic(pfn_window_from_point_t)     g_orig_window_from_point = NULL;
@@ -432,6 +439,7 @@ typedef struct {
    uint32_t    rapid_peek_streak;
    uint64_t    last_yield_ns;
    uint32_t    rapid_yield_streak;
+   uint32_t    seen_prio_epoch;
 } thread_tls_t;
 
 static __thread thread_tls_t t_tls;
@@ -576,9 +584,26 @@ static inline uint32_t fast_current_win32_tid(void) {
    return 0U;
 }
 
+static bool is_bg_thread_name(const char *tname) {
+   if (!tname || !tname[0]) return false;
+   if (strncasecmp(tname, "wine_", 5) == 0) return true;
+   return (strcasestr(tname, "background") != NULL ||
+           strcasestr(tname, "precompile") != NULL ||
+           strcasestr(tname, "telemetry") != NULL ||
+           strcasestr(tname, "analytics") != NULL ||
+           strcasestr(tname, "crash") != NULL);
+}
+
 static void maybe_apply_deferred_thread_qos(void) {
-   if (!g_is_game_process || t_tls.explicit_prio_set || t_tls.default_qos_applied || pthread_main_np() != 0)
+   if (!g_is_game_process || pthread_main_np() != 0)
       return;
+   uint32_t cur_ep = atomic_load_explicit(&g_tid_prio_epoch, memory_order_relaxed);
+   if (t_tls.explicit_prio_set && t_tls.seen_prio_epoch == cur_ep)
+      return;
+   if (t_tls.default_qos_applied && t_tls.seen_prio_epoch == cur_ep)
+      return;
+   t_tls.seen_prio_epoch = cur_ep;
+
    uint32_t tid = fast_current_win32_tid();
    if (tid != 0U) {
       tid_state_t *ts = tid_slot_find(tid, false);
@@ -591,6 +616,7 @@ static void maybe_apply_deferred_thread_qos(void) {
             apply_self_qos(qos, rel_p);
             t_tls.last_base_prio = bp;
             t_tls.has_base_prio = true;
+            t_tls.explicit_prio_set = true;
             t_tls.default_qos_applied = true;
             return;
          }
@@ -602,30 +628,26 @@ static void maybe_apply_deferred_thread_qos(void) {
             apply_self_qos(qos, rel_p);
             t_tls.last_nt_prio = np;
             t_tls.has_nt_prio = true;
+            t_tls.explicit_prio_set = true;
             t_tls.default_qos_applied = true;
             return;
          }
       }
    }
+   if (t_tls.explicit_prio_set || t_tls.default_qos_applied)
+      return;
+
+   /* Engine-agnostic game thread QoS placement:
+    * Keep explicitly named background/precompile/telemetry pools on E-cores (UTILITY),
+    * and promote normal-priority active game workers from DEFAULT onto P-cores (USER_INITIATED). */
    char tname[64];
    tname[0] = '\0';
-   if (pthread_getname_np(pthread_self(), tname, sizeof(tname)) == 0 && tname[0] != '\0') {
-      if (strncmp(tname, "redDispatcher", 13) == 0 ||
-          strncmp(tname, "Foreground Worker", 17) == 0 ||
-          strncmp(tname, "GameThread", 10) == 0) {
-         apply_self_qos(QOS_CLASS_USER_INITIATED, 0);
-         t_tls.default_qos_applied = true;
-         return;
-      }
-      if (strncmp(tname, "Background Worker", 17) == 0 ||
-          strncmp(tname, "PSOPrecompilePool", 17) == 0 ||
-          strncmp(tname, "BackgroundThreadPool", 20) == 0) {
-         apply_self_qos(QOS_CLASS_UTILITY, -12);
-         t_tls.default_qos_applied = true;
-         return;
-      }
-      t_tls.default_qos_applied = true;
+   if (pthread_getname_np(pthread_self(), tname, sizeof(tname)) == 0 && is_bg_thread_name(tname)) {
+      apply_self_qos(QOS_CLASS_UTILITY, -12);
+   } else {
+      apply_self_qos(QOS_CLASS_USER_INITIATED, 0);
    }
+   t_tls.default_qos_applied = true;
 }
 
 /* Fix #1A: win32u.so!NtUserPeekMessage -> _NtYieldExecution (__DATA_CONST,__got)
@@ -656,28 +678,70 @@ static uint32_t shim_win32u_PeekMessage_Yield(void) {
 }
 
 /* Fix #1B: PE SwitchToThread() -> ntdll.so!NtYieldExecution
- * Do one user-space pause spin when >= 15 us elapsed since last yield; if the
- * worker immediately re-yields (< 15 us, empty job queue), hand off cleanly via
- * orig NtYieldExecution instead of timer-coalesced nanosleep or P-core spin burn. */
+ * Under Rosetta 2 on Apple Silicon, __builtin_ia32_pause() lowers to a 1-cycle ARM64
+ * yield NOP (~0.25 ns), and XNU sched_yield() calls swtch_pri(0) which depresses the
+ * thread to Mach priority 0 for up to 10 ms (~190k CSW/s on multi-worker engines).
+ * Progressive user-space pause across streaks 1..31 followed by a clean 15 us nanosleep
+ * on streak 32 yields the core cleanly without priority-0 depression! */
 static uint32_t shim_NtYieldExecution(void) {
    maybe_apply_deferred_thread_qos();
 
    uint64_t now = shim_now_ns();
    uint64_t dt = now - t_tls.last_yield_ns;
    t_tls.last_yield_ns = now;
-   if (dt < 15000ULL) {
-      pfn_nt_yield_t orig = atomic_load_explicit(&g_orig_nt_yield, memory_order_relaxed);
-      atomic_fetch_add_explicit(&g_cnt_yield_orig, 1ULL, memory_order_relaxed);
+   if (dt < 50000ULL) {
+      uint32_t streak = ++t_tls.rapid_yield_streak;
+      if (streak >= 32U) {
+         t_tls.rapid_yield_streak = 0U;
+         struct timespec ts = { 0, 15000 };
+         nanosleep(&ts, NULL);
+         atomic_fetch_add_explicit(&g_cnt_yield_orig, 1ULL, memory_order_relaxed);
+         shim_log_tick_maybe(now);
+         return 0U;
+      }
+      uint32_t spins = (streak < 8U) ? 32U : ((streak < 16U) ? 64U : 128U);
+      for (uint32_t i = 0; i < spins; i++) {
+         __builtin_ia32_pause();
+      }
+      atomic_fetch_add_explicit(&g_cnt_yield_fast, 1ULL, memory_order_relaxed);
       shim_log_tick_maybe(now);
-      return orig ? orig() : 0U;
+      return STATUS_NO_YIELD_PERFORMED;
    }
 
-   for (int i = 0; i < 6; i++) {
+   t_tls.rapid_yield_streak = 0U;
+   for (int i = 0; i < 16; i++) {
       __builtin_ia32_pause();
    }
    atomic_fetch_add_explicit(&g_cnt_yield_fast, 1ULL, memory_order_relaxed);
    shim_log_tick_maybe(now);
    return STATUS_NO_YIELD_PERFORMED;
+}
+
+static inline void fast_sync_check_thread_qos(void) {
+   if (__builtin_expect(g_is_game_process, 1)) {
+      uint32_t ep = atomic_load_explicit(&g_tid_prio_epoch, memory_order_relaxed);
+      if (__builtin_expect(t_tls.seen_prio_epoch != ep || (!t_tls.default_qos_applied && !t_tls.explicit_prio_set), 0))
+         maybe_apply_deferred_thread_qos();
+   }
+}
+
+static uint32_t shim_NtWaitForSingleObject(void *handle, uint8_t alertable, const int64_t *timeout) {
+   fast_sync_check_thread_qos();
+   pfn_nt_wait_single_t orig = atomic_load_explicit(&g_orig_nt_wait_single, memory_order_relaxed);
+   return orig ? orig(handle, alertable, timeout) : STATUS_INVALID_PARAMETER;
+}
+
+static uint32_t shim_NtWaitForMultipleObjects(uint32_t count, void *const *handles, uint32_t wait_type,
+                                              uint8_t alertable, const int64_t *timeout) {
+   fast_sync_check_thread_qos();
+   pfn_nt_wait_multi_t orig = atomic_load_explicit(&g_orig_nt_wait_multi, memory_order_relaxed);
+   return orig ? orig(count, handles, wait_type, alertable, timeout) : STATUS_INVALID_PARAMETER;
+}
+
+static uint32_t shim_NtWaitForAlertByThreadId(void *address, const int64_t *timeout) {
+   fast_sync_check_thread_qos();
+   pfn_nt_wait_alert_tid_t orig = atomic_load_explicit(&g_orig_nt_wait_alert_tid, memory_order_relaxed);
+   return orig ? orig(address, timeout) : STATUS_INVALID_PARAMETER;
 }
 
 /* Fix #2: In-process NtSetInformationThread / NtQueryInformationThread */
@@ -791,6 +855,7 @@ static uint32_t shim_NtSetInformationThread(void *handle, uint32_t info_class, c
       uint32_t st = orig(handle, info_class, data, len);
       if (st == 0U && ts) {
          atomic_store_explicit(&ts->base_prio, eff, memory_order_relaxed);
+         atomic_fetch_add_explicit(&g_tid_prio_epoch, 1U, memory_order_relaxed);
       }
       return st;
    }
@@ -841,6 +906,7 @@ static uint32_t shim_NtSetInformationThread(void *handle, uint32_t info_class, c
       uint32_t st = orig(handle, info_class, data, len);
       if (st == 0U && ts) {
          atomic_store_explicit(&ts->nt_prio, prio, memory_order_relaxed);
+         atomic_fetch_add_explicit(&g_tid_prio_epoch, 1U, memory_order_relaxed);
       }
       return st;
    }
@@ -1114,6 +1180,8 @@ static bool is_helper_exe(const char *base) {
       "winedevice.exe", "conhost.exe", "rundll32.exe", "reg.exe", "cmd.exe", "taskkill.exe",
       "crashreporter.exe", "redengineerrorreporter.exe", "crs-handler.exe",
       "redprelauncher.exe", "ueprereqsetup_x64.exe", "vc_redist.x64.exe",
+      "launcher.exe", "launcherpatcher.exe", "socialclubhelper.exe",
+      "rockstarservice.exe", "rockstarerrorhandler.exe", "playrdr2.exe",
       "wineboot.exe", "winemenubuilder.exe", "start.exe", "wine_input_ctrl.exe", NULL
    };
    for (int i = 0; k_helpers[i]; i++) {
@@ -1125,7 +1193,11 @@ static bool is_helper_exe(const char *base) {
 static bool is_utility_bg_exe(const char *base) {
    return (strcasecmp(base, "steamwebhelper.exe") == 0 ||
            strcasecmp(base, "gameoverlayui.exe") == 0 ||
-           strcasecmp(base, "gameoverlayui64.exe") == 0);
+           strcasecmp(base, "gameoverlayui64.exe") == 0 ||
+           strcasecmp(base, "socialclubhelper.exe") == 0 ||
+           strcasecmp(base, "launcher.exe") == 0 ||
+           strcasecmp(base, "launcherpatcher.exe") == 0 ||
+           strcasecmp(base, "rockstarservice.exe") == 0);
 }
 
 static void classify_wine_client(void) {
@@ -1246,11 +1318,14 @@ static void on_dyld_image_added(const struct mach_header *mh_raw, intptr_t slide
       void *sym_teb = find_defined_sym(&sv, "_NtCurrentTeb");
       void *sym_sit = find_defined_sym(&sv, "_NtSetInformationThread");
       void *sym_qit = find_defined_sym(&sv, "_NtQueryInformationThread");
+      void *sym_ws1 = find_defined_sym(&sv, "_NtWaitForSingleObject");
+      void *sym_wsm = find_defined_sym(&sv, "_NtWaitForMultipleObjects");
+      void *sym_wat = find_defined_sym(&sv, "_NtWaitForAlertByThreadId");
       if (sym_teb) {
          atomic_store_explicit(&g_orig_nt_current_teb, (pfn_nt_current_teb_t)sym_teb, memory_order_release);
       }
       if (sym_sit) {
-         int n_y = 0, n_s = 0, n_q = 0;
+         int n_y = 0, n_s = 0, n_q = 0, n_w = 0;
          if (g_opt_no_yield) {
             atomic_store_explicit(&g_orig_nt_yield, (pfn_nt_yield_t)sym_yield, memory_order_release);
             n_y = swap_data_slot(mh, slide, sym_yield, (void *)(uintptr_t)&shim_NtYieldExecution);
@@ -1260,12 +1335,24 @@ static void on_dyld_image_added(const struct mach_header *mh_raw, intptr_t slide
             atomic_store_explicit(&g_orig_nt_set_info_thread,   (pfn_nt_set_info_thread_t)sym_sit, memory_order_release);
             n_q = swap_data_slot(mh, slide, sym_qit, (void *)(uintptr_t)&shim_NtQueryInformationThread);
             n_s = swap_data_slot(mh, slide, sym_sit, (void *)(uintptr_t)&shim_NtSetInformationThread);
+            if (sym_ws1) {
+               atomic_store_explicit(&g_orig_nt_wait_single, (pfn_nt_wait_single_t)sym_ws1, memory_order_release);
+               n_w += swap_data_slot(mh, slide, sym_ws1, (void *)(uintptr_t)&shim_NtWaitForSingleObject);
+            }
+            if (sym_wsm) {
+               atomic_store_explicit(&g_orig_nt_wait_multi, (pfn_nt_wait_multi_t)sym_wsm, memory_order_release);
+               n_w += swap_data_slot(mh, slide, sym_wsm, (void *)(uintptr_t)&shim_NtWaitForMultipleObjects);
+            }
+            if (sym_wat) {
+               atomic_store_explicit(&g_orig_nt_wait_alert_tid, (pfn_nt_wait_alert_tid_t)sym_wat, memory_order_release);
+               n_w += swap_data_slot(mh, slide, sym_wat, (void *)(uintptr_t)&shim_NtWaitForAlertByThreadId);
+            }
          }
          g_ntdll_patched = true;
          if (g_cpu_log) {
             fprintf(stderr,
-                    "[cpu-shim] pid=%d exe=%s ntdll.so patched yield=%d set_info=%d query_info=%d\n",
-                    (int)getpid(), g_exe_name, n_y, n_s, n_q);
+                    "[cpu-shim] pid=%d exe=%s ntdll.so patched yield=%d set_info=%d query_info=%d waits=%d\n",
+                    (int)getpid(), g_exe_name, n_y, n_s, n_q, n_w);
          }
       }
    }

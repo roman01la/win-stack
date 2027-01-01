@@ -7,6 +7,17 @@
  * ID3D12GraphicsCommandList10 (Direct-to-tape SPSC ring streaming!)
  * ============================================================================ */
 static void cl_flush_pend_gfx(struct px_cmd_list *c);
+static void cl_flush_pend_comp(struct px_cmd_list *c);
+
+static inline void cl_reset_tracked_state(struct px_cmd_list *c, uint64_t initial_pso) {
+   c->cur_gfx_rs = 0ULL;
+   c->cur_comp_rs = 0ULL;
+   c->cur_pso = initial_pso;
+   c->cur_topo = 0U;
+   c->cur_stencil_ref = 0U;
+   c->cur_topo_valid = false;
+   c->cur_stencil_valid = false;
+}
 
 static void cl_flush_tape_raw(struct px_cmd_list *cl) {
    if (cl->tape_len == 0) return;
@@ -31,6 +42,7 @@ static void cl_flush_tape_raw(struct px_cmd_list *cl) {
 
 static void cl_flush_tape(struct px_cmd_list *cl) {
    if (__builtin_expect(cl->pend_flags != 0, 0)) cl_flush_pend_gfx(cl);
+   if (__builtin_expect(cl->cpend_flags != 0, 0)) cl_flush_pend_comp(cl);
    cl_flush_tape_raw(cl);
 }
 
@@ -56,6 +68,12 @@ static inline bool cl_can_fuse_gfx(const struct px_cmd_list *c) {
           c->type == D3D12_COMMAND_LIST_TYPE_BUNDLE;
 }
 
+static inline bool cl_can_fuse_comp(const struct px_cmd_list *c) {
+   return c->type == D3D12_COMMAND_LIST_TYPE_DIRECT ||
+          c->type == D3D12_COMMAND_LIST_TYPE_COMPUTE ||
+          c->type == D3D12_COMMAND_LIST_TYPE_BUNDLE;
+}
+
 static void cl_emit_gfx_pack(struct px_cmd_list *c, uint16_t action,
                              const void *act_pay, uint32_t act_len) {
    uint16_t fl = (uint16_t)((c->pend_flags & ~D3D12_GFX_PACK_DIRTY & ~D3D12_GFX_PACK_ACT_MASK) |
@@ -68,12 +86,13 @@ static void cl_emit_gfx_pack(struct px_cmd_list *c, uint16_t action,
 
    uint32_t n_vbs = (uint32_t)__builtin_popcount((unsigned)vbm);
    uint32_t plen = (uint32_t)sizeof(struct d3d12_w_cl_gfx_pack_hdr);
-   if (fl & D3D12_GFX_PACK_HAS_RS)   plen += 8U;
-   if (fl & D3D12_GFX_PACK_HAS_PSO)  plen += 8U;
-   if (fl & D3D12_GFX_PACK_HAS_TOPO) plen += 8U;
+   if (fl & D3D12_GFX_PACK_HAS_RS)      plen += 8U;
+   if (fl & D3D12_GFX_PACK_HAS_PSO)     plen += 8U;
+   if (fl & D3D12_GFX_PACK_HAS_TOPO)    plen += 8U;
+   if (fl & D3D12_GFX_PACK_HAS_STENCIL) plen += 8U;
    plen += (uint32_t)nr * (uint32_t)sizeof(struct d3d12_w_root_batch_item);
    plen += n_vbs * (uint32_t)sizeof(D3D12_VERTEX_BUFFER_VIEW);
-   if (fl & D3D12_GFX_PACK_HAS_IB)   plen += (uint32_t)sizeof(struct d3d12_w_gfx_pack_ib);
+   if (fl & D3D12_GFX_PACK_HAS_IB)      plen += (uint32_t)sizeof(struct d3d12_w_gfx_pack_ib);
    plen += act_len;
 
    uint8_t *p = (uint8_t *)cl_tape_alloc_raw(c, D3D12_OP_CL_GFX_DRAW_PACK, plen);
@@ -96,6 +115,11 @@ static void cl_emit_gfx_pack(struct px_cmd_list *c, uint16_t action,
    if (fl & D3D12_GFX_PACK_HAS_TOPO) {
       uint32_t tp[2] = { c->pend_topo, 0U };
       memcpy(cur, tp, 8U);
+      cur += 8U;
+   }
+   if (fl & D3D12_GFX_PACK_HAS_STENCIL) {
+      uint32_t sr[2] = { c->pend_stencil_ref, 0U };
+      memcpy(cur, sr, 8U);
       cur += 8U;
    }
    if (nr > 0) {
@@ -121,13 +145,79 @@ static void cl_emit_gfx_pack(struct px_cmd_list *c, uint16_t action,
    }
 }
 
+static void cl_emit_comp_pack(struct px_cmd_list *c, uint16_t action,
+                              const void *act_pay, uint32_t act_len) {
+   uint16_t fl = (uint16_t)((c->cpend_flags & ~D3D12_COMP_PACK_DIRTY & ~D3D12_COMP_PACK_ACT_MASK) |
+                            (action & D3D12_COMP_PACK_ACT_MASK));
+   uint8_t nr = c->cpend_n_roots;
+   c->cpend_flags = 0;
+   c->cpend_n_roots = 0;
+
+   uint32_t plen = (uint32_t)sizeof(struct d3d12_w_cl_comp_pack_hdr);
+   if (fl & D3D12_COMP_PACK_HAS_RS)  plen += 8U;
+   if (fl & D3D12_COMP_PACK_HAS_PSO) plen += 8U;
+   plen += (uint32_t)nr * (uint32_t)sizeof(struct d3d12_w_root_batch_item);
+   plen += act_len;
+
+   uint8_t *p = (uint8_t *)cl_tape_alloc_raw(c, D3D12_OP_CL_COMP_DISPATCH_PACK, plen);
+   if (!p) return;
+   struct d3d12_w_cl_comp_pack_hdr *h = (struct d3d12_w_cl_comp_pack_hdr *)p;
+   h->cl = c->remote;
+   h->flags = fl;
+   h->n_roots = nr;
+   memset(h->_pad, 0, sizeof(h->_pad));
+   uint8_t *cur = p + sizeof(*h);
+   if (fl & D3D12_COMP_PACK_HAS_RS) {
+      memcpy(cur, &c->cpend_comp_rs, 8U);
+      cur += 8U;
+   }
+   if (fl & D3D12_COMP_PACK_HAS_PSO) {
+      memcpy(cur, &c->cpend_pso, 8U);
+      cur += 8U;
+   }
+   if (nr > 0) {
+      size_t rsz = (size_t)nr * sizeof(struct d3d12_w_root_batch_item);
+      memcpy(cur, c->cpend_roots, rsz);
+      cur += rsz;
+   }
+   if (act_len > 0 && act_pay) {
+      memcpy(cur, act_pay, act_len);
+   }
+}
+
 static void cl_flush_pend_gfx(struct px_cmd_list *c) {
    if (c->pend_flags != 0)
       cl_emit_gfx_pack(c, D3D12_GFX_PACK_ACT_NONE, NULL, 0U);
 }
 
+static void cl_flush_pend_comp(struct px_cmd_list *c) {
+   if (c->cpend_flags != 0)
+      cl_emit_comp_pack(c, D3D12_COMP_PACK_ACT_NONE, NULL, 0U);
+}
+
+static inline void cl_prepare_comp_stage(struct px_cmd_list *c) {
+   if (__builtin_expect(c->pend_flags != 0, 0)) {
+      if ((c->pend_flags & ~(D3D12_GFX_PACK_HAS_PSO | D3D12_GFX_PACK_DIRTY)) == 0 &&
+          c->pend_vb_mask == 0 && c->pend_n_roots == 0) {
+         if (c->pend_flags & D3D12_GFX_PACK_HAS_PSO) {
+            c->cpend_pso = c->pend_pso;
+            c->cpend_flags |= (uint16_t)(D3D12_COMP_PACK_HAS_PSO | D3D12_COMP_PACK_DIRTY);
+         }
+         c->pend_flags = 0;
+      } else {
+         cl_flush_pend_gfx(c);
+      }
+   }
+}
+
+static inline void cl_prepare_gfx_stage(struct px_cmd_list *c) {
+   if (__builtin_expect(c->cpend_flags != 0, 0))
+      cl_flush_pend_comp(c);
+}
+
 static void *cl_tape_alloc(struct px_cmd_list *cl, uint32_t op, uint32_t len) {
    if (__builtin_expect(cl->pend_flags != 0, 0)) cl_flush_pend_gfx(cl);
+   if (__builtin_expect(cl->cpend_flags != 0, 0)) cl_flush_pend_comp(cl);
    return cl_tape_alloc_raw(cl, op, len);
 }
 
@@ -173,6 +263,8 @@ static ULONG STDMETHODCALLTYPE cl_Release(ID3D12GraphicsCommandList10 *This) {
          c->pend_flags = 0;
          c->pend_vb_mask = 0;
          c->pend_n_roots = 0;
+         c->cpend_flags = 0;
+         c->cpend_n_roots = 0;
          c->tape_len = 0;
          c->tape_last_off = 0;
          c->is_open = false;
@@ -216,6 +308,7 @@ static HRESULT STDMETHODCALLTYPE cl_Close(ID3D12GraphicsCommandList10 *This) {
 static HRESULT STDMETHODCALLTYPE cl_Reset(ID3D12GraphicsCommandList10 *This, ID3D12CommandAllocator *al, ID3D12PipelineState *pso) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
    struct px_cmd_alloc *pa = (struct px_cmd_alloc *)al;
+   uint64_t pso_h = pso ? ((struct px_simple_obj *)pso)->remote : 0ULL;
    if (pa) ID3D12CommandAllocator_AddRef(al);
    if (c->cur_alloc) ID3D12CommandAllocator_Release(&c->cur_alloc->iface);
    c->cur_alloc = pa;
@@ -223,6 +316,9 @@ static HRESULT STDMETHODCALLTYPE cl_Reset(ID3D12GraphicsCommandList10 *This, ID3
    c->pend_flags = 0;
    c->pend_vb_mask = 0;
    c->pend_n_roots = 0;
+   c->cpend_flags = 0;
+   c->cpend_n_roots = 0;
+   cl_reset_tracked_state(c, pso_h);
    if (pa) InterlockedExchange(&pa->dirty_on_ring, 1);
    if (g_sync_mode != 2 && pa) {
       if (pa->ring_slot != c->ring_slot) {
@@ -234,19 +330,24 @@ static HRESULT STDMETHODCALLTYPE cl_Reset(ID3D12GraphicsCommandList10 *This, ID3
       if (is_multiring()) InterlockedOr(&pa->used_slot_mask, (LONG)(1U << pa->ring_slot));
    }
    struct d3d12_w_cl_reset *a = cl_tape_alloc(c, D3D12_OP_CL_RESET, sizeof(*a));
-   if (a) { a->cl = c->remote; a->alloc = pa ? pa->remote : 0; a->pso = pso ? ((struct px_simple_obj *)pso)->remote : 0; }
+   if (a) { a->cl = c->remote; a->alloc = pa ? pa->remote : 0; a->pso = pso_h; }
    return S_OK;
 }
 static void STDMETHODCALLTYPE cl_ClearState(ID3D12GraphicsCommandList10 *This, ID3D12PipelineState *pso) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   uint64_t pso_h = pso ? ((struct px_simple_obj *)pso)->remote : 0ULL;
    c->pend_flags = 0;
    c->pend_vb_mask = 0;
    c->pend_n_roots = 0;
+   c->cpend_flags = 0;
+   c->cpend_n_roots = 0;
+   cl_reset_tracked_state(c, pso_h);
    struct d3d12_w_cl_set_obj *a = cl_tape_alloc(c, D3D12_OP_CL_CLEAR_STATE, sizeof(*a));
-   if (a) { a->cl = c->remote; a->obj = pso ? ((struct px_simple_obj *)pso)->remote : 0; }
+   if (a) { a->cl = c->remote; a->obj = pso_h; }
 }
 static void STDMETHODCALLTYPE cl_DrawInstanced(ID3D12GraphicsCommandList10 *This, UINT vc, UINT ic, UINT sv, UINT si) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   cl_prepare_gfx_stage(c);
    if (c->pend_flags != 0) {
       struct d3d12_w_gfx_pack_draw_inst di = { vc, ic, sv, si };
       cl_emit_gfx_pack(c, D3D12_GFX_PACK_ACT_DRAW_INST, &di, sizeof(di));
@@ -259,6 +360,7 @@ static bool cl_tape_ensure_extra(struct px_cmd_list *c, uint32_t extra);
 
 static void STDMETHODCALLTYPE cl_DrawIndexedInstanced(ID3D12GraphicsCommandList10 *This, UINT ic, UINT instc, UINT si, INT bv, UINT sinst) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   cl_prepare_gfx_stage(c);
    if (c->pend_flags != 0) {
       struct d3d12_w_gfx_pack_draw_idx dx = { ic, instc, si, bv, sinst, 0 };
       cl_emit_gfx_pack(c, D3D12_GFX_PACK_ACT_DRAW_IDX, &dx, sizeof(dx));
@@ -315,7 +417,13 @@ static void STDMETHODCALLTYPE cl_DrawIndexedInstanced(ID3D12GraphicsCommandList1
 }
 static void STDMETHODCALLTYPE cl_Dispatch(ID3D12GraphicsCommandList10 *This, UINT x, UINT y, UINT z) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
-   struct d3d12_w_cl_dispatch *a = cl_tape_alloc(c, D3D12_OP_CL_DISPATCH, sizeof(*a));
+   cl_prepare_comp_stage(c);
+   if (c->cpend_flags != 0) {
+      struct d3d12_w_comp_pack_dispatch dp = { x, y, z, 0U };
+      cl_emit_comp_pack(c, D3D12_COMP_PACK_ACT_DISPATCH, &dp, sizeof(dp));
+      return;
+   }
+   struct d3d12_w_cl_dispatch *a = cl_tape_alloc_raw(c, D3D12_OP_CL_DISPATCH, sizeof(*a));
    if (a) { a->cl = c->remote; a->x = x; a->y = y; a->z = z; a->_pad = 0; }
 }
 static void STDMETHODCALLTYPE cl_CopyBufferRegion(ID3D12GraphicsCommandList10 *This, ID3D12Resource *dst, UINT64 doff, ID3D12Resource *src, UINT64 soff, UINT64 bytes) {
@@ -367,13 +475,18 @@ static void STDMETHODCALLTYPE cl_ResolveSubresource(ID3D12GraphicsCommandList10 
 }
 static void STDMETHODCALLTYPE cl_IASetPrimitiveTopology(ID3D12GraphicsCommandList10 *This, D3D12_PRIMITIVE_TOPOLOGY topo) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   uint32_t tp = (uint32_t)topo;
+   if (c->cur_topo_valid && c->cur_topo == tp) return;
+   c->cur_topo = tp;
+   c->cur_topo_valid = true;
    if (cl_can_fuse_gfx(c)) {
-      c->pend_topo = (uint32_t)topo;
+      cl_prepare_gfx_stage(c);
+      c->pend_topo = tp;
       c->pend_flags |= (uint16_t)(D3D12_GFX_PACK_HAS_TOPO | D3D12_GFX_PACK_DIRTY);
       return;
    }
    struct d3d12_w_cl_set_u32 *a = cl_tape_alloc(c, D3D12_OP_CL_IA_SET_TOPO, sizeof(*a));
-   if (a) { a->cl = c->remote; a->val = (uint32_t)topo; a->_pad = 0; }
+   if (a) { a->cl = c->remote; a->val = tp; a->_pad = 0; }
 }
 static void STDMETHODCALLTYPE cl_RSSetViewports(ID3D12GraphicsCommandList10 *This, UINT n, const D3D12_VIEWPORT *vps) {
    if (n == 0 || !vps) return;
@@ -404,18 +517,36 @@ static void STDMETHODCALLTYPE cl_OMSetBlendFactor(ID3D12GraphicsCommandList10 *T
 }
 static void STDMETHODCALLTYPE cl_OMSetStencilRef(ID3D12GraphicsCommandList10 *This, UINT ref) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   if (c->cur_stencil_valid && c->cur_stencil_ref == ref) return;
+   c->cur_stencil_ref = ref;
+   c->cur_stencil_valid = true;
+   if (cl_can_fuse_gfx(c)) {
+      cl_prepare_gfx_stage(c);
+      c->pend_stencil_ref = ref;
+      c->pend_flags |= (uint16_t)(D3D12_GFX_PACK_HAS_STENCIL | D3D12_GFX_PACK_DIRTY);
+      return;
+   }
    struct d3d12_w_cl_set_u32 *a = cl_tape_alloc(c, D3D12_OP_CL_OM_STENCIL_REF, sizeof(*a));
    if (a) { a->cl = c->remote; a->val = ref; a->_pad = 0; }
 }
 static void STDMETHODCALLTYPE cl_SetPipelineState(ID3D12GraphicsCommandList10 *This, ID3D12PipelineState *pso) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   uint64_t pso_h = pso ? ((struct px_simple_obj *)pso)->remote : 0ULL;
+   if (pso_h != 0ULL && c->cur_pso == pso_h) return;
+   c->cur_pso = pso_h;
+   if (c->type == D3D12_COMMAND_LIST_TYPE_COMPUTE || (c->cpend_flags != 0 && c->pend_flags == 0)) {
+      c->cpend_pso = pso_h;
+      c->cpend_flags |= (uint16_t)(D3D12_COMP_PACK_HAS_PSO | D3D12_COMP_PACK_DIRTY);
+      return;
+   }
    if (cl_can_fuse_gfx(c)) {
-      c->pend_pso = pso ? ((struct px_simple_obj *)pso)->remote : 0ULL;
+      cl_prepare_gfx_stage(c);
+      c->pend_pso = pso_h;
       c->pend_flags |= (uint16_t)(D3D12_GFX_PACK_HAS_PSO | D3D12_GFX_PACK_DIRTY);
       return;
    }
    struct d3d12_w_cl_set_obj *a = cl_tape_alloc(c, D3D12_OP_CL_SET_PSO, sizeof(*a));
-   if (a) { a->cl = c->remote; a->obj = pso ? ((struct px_simple_obj *)pso)->remote : 0; }
+   if (a) { a->cl = c->remote; a->obj = pso_h; }
 }
 static void STDMETHODCALLTYPE cl_ResourceBarrier(ID3D12GraphicsCommandList10 *This, UINT n, const D3D12_RESOURCE_BARRIER *bs) {
    if (n == 0 || !bs) return;
@@ -446,6 +577,7 @@ static void STDMETHODCALLTYPE cl_ExecuteBundle(ID3D12GraphicsCommandList10 *This
    struct px_cmd_list *c = (struct px_cmd_list *)This;
    struct px_cmd_list *bc = (struct px_cmd_list *)b;
    if (bc) { cl_flush_tape(bc); vm_ring_drain(1U << bc->ring_slot); }
+   cl_reset_tracked_state(c, 0ULL);
    struct d3d12_w_cl_set_obj *a = cl_tape_alloc(c, D3D12_OP_CL_EXEC_BUNDLE, sizeof(*a));
    if (a) { a->cl = c->remote; a->obj = bc ? bc->remote : 0; }
 }
@@ -459,22 +591,37 @@ static void STDMETHODCALLTYPE cl_SetDescriptorHeaps(ID3D12GraphicsCommandList10 
 }
 static void STDMETHODCALLTYPE cl_SetComputeRootSignature(ID3D12GraphicsCommandList10 *This, ID3D12RootSignature *rs) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   uint64_t rs_h = get_rs_remote(rs);
+   if (rs_h != 0ULL && c->cur_comp_rs == rs_h) return;
+   c->cur_comp_rs = rs_h;
+   if (cl_can_fuse_comp(c)) {
+      cl_prepare_comp_stage(c);
+      if (c->cpend_n_roots > 0) cl_flush_pend_comp(c);
+      c->cpend_comp_rs = rs_h;
+      c->cpend_flags |= (uint16_t)(D3D12_COMP_PACK_HAS_RS | D3D12_COMP_PACK_DIRTY);
+      return;
+   }
    struct d3d12_w_cl_set_obj *a = cl_tape_alloc(c, D3D12_OP_CL_SET_COMP_RS, sizeof(*a));
-   if (a) { a->cl = c->remote; a->obj = get_rs_remote(rs); }
+   if (a) { a->cl = c->remote; a->obj = rs_h; }
 }
 static void STDMETHODCALLTYPE cl_SetGraphicsRootSignature(ID3D12GraphicsCommandList10 *This, ID3D12RootSignature *rs) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   uint64_t rs_h = get_rs_remote(rs);
+   if (rs_h != 0ULL && c->cur_gfx_rs == rs_h) return;
+   c->cur_gfx_rs = rs_h;
    if (cl_can_fuse_gfx(c)) {
+      cl_prepare_gfx_stage(c);
       if (c->pend_n_roots > 0) cl_flush_pend_gfx(c);
-      c->pend_gfx_rs = get_rs_remote(rs);
+      c->pend_gfx_rs = rs_h;
       c->pend_flags |= (uint16_t)(D3D12_GFX_PACK_HAS_RS | D3D12_GFX_PACK_DIRTY);
       return;
    }
    struct d3d12_w_cl_set_obj *a = cl_tape_alloc(c, D3D12_OP_CL_SET_GFX_RS, sizeof(*a));
-   if (a) { a->cl = c->remote; a->obj = get_rs_remote(rs); }
+   if (a) { a->cl = c->remote; a->obj = rs_h; }
 }
 static inline void cl_stage_gfx_root_item(struct px_cmd_list *c, UINT idx, uint16_t kind,
                                           uint16_t pad, uint64_t val) {
+   cl_prepare_gfx_stage(c);
    if (c->pend_n_roots >= D3D12_ROOT_BATCH_MAX)
       cl_flush_pend_gfx(c);
    struct d3d12_w_root_batch_item *it = &c->pend_roots[c->pend_n_roots++];
@@ -484,21 +631,19 @@ static inline void cl_stage_gfx_root_item(struct px_cmd_list *c, UINT idx, uint1
    it->val = val;
    c->pend_flags |= D3D12_GFX_PACK_DIRTY;
 }
-static bool cl_single_root_kind(uint32_t op, bool is_comp, uint16_t *out_kind) {
-   if (is_comp) {
-      if (op == D3D12_OP_CL_SET_COMP_CBV)   { *out_kind = D3D12_ROOT_KIND_CBV;   return true; }
-      if (op == D3D12_OP_CL_SET_COMP_TABLE) { *out_kind = D3D12_ROOT_KIND_TABLE; return true; }
-      if (op == D3D12_OP_CL_SET_COMP_SRV)   { *out_kind = D3D12_ROOT_KIND_SRV;   return true; }
-      if (op == D3D12_OP_CL_SET_COMP_UAV)   { *out_kind = D3D12_ROOT_KIND_UAV;   return true; }
-   } else {
-      if (op == D3D12_OP_CL_SET_GFX_CBV)    { *out_kind = D3D12_ROOT_KIND_CBV;   return true; }
-      if (op == D3D12_OP_CL_SET_GFX_TABLE)  { *out_kind = D3D12_ROOT_KIND_TABLE; return true; }
-      if (op == D3D12_OP_CL_SET_GFX_SRV)    { *out_kind = D3D12_ROOT_KIND_SRV;   return true; }
-      if (op == D3D12_OP_CL_SET_GFX_UAV)    { *out_kind = D3D12_ROOT_KIND_UAV;   return true; }
-   }
-   return false;
+static inline void cl_stage_comp_root_item(struct px_cmd_list *c, UINT idx, uint16_t kind,
+                                           uint16_t pad, uint64_t val) {
+   cl_prepare_comp_stage(c);
+   if (c->cpend_n_roots >= D3D12_ROOT_BATCH_MAX)
+      cl_flush_pend_comp(c);
+   struct d3d12_w_root_batch_item *it = &c->cpend_roots[c->cpend_n_roots++];
+   it->root_idx = idx;
+   it->kind = kind;
+   it->_pad = pad;
+   it->val = val;
+   c->cpend_flags |= D3D12_COMP_PACK_DIRTY;
 }
-static bool cl_tape_ensure_extra(struct px_cmd_list *c, uint32_t extra) {
+static inline bool cl_tape_ensure_extra(struct px_cmd_list *c, uint32_t extra) {
    if (c->tape_len + extra <= c->tape_cap) return true;
    uint32_t ncap = c->tape_cap ? c->tape_cap * 2U : 65536U;
    while (ncap < c->tape_len + extra) ncap *= 2U;
@@ -508,93 +653,16 @@ static bool cl_tape_ensure_extra(struct px_cmd_list *c, uint32_t extra) {
    c->tape_cap = ncap;
    return true;
 }
-static bool cl_try_append_comp_root_item(struct px_cmd_list *c, UINT idx, uint16_t kind,
-                                         uint16_t pad, uint64_t val) {
-   if (__builtin_expect(c->pend_flags != 0, 0)) cl_flush_pend_gfx(c);
-   if (c->tape && c->tape_len >= sizeof(struct px_ring_rec) && c->tape_last_off < c->tape_len) {
-      struct px_ring_rec *rec = (struct px_ring_rec *)(c->tape + c->tape_last_off);
-      if (c->tape_last_off + rec->rec_size == c->tape_len) {
-         uint16_t old_kind = 0;
-         if (rec->opcode == D3D12_OP_CL_SET_COMP_ROOT_BATCH) {
-            struct d3d12_w_cl_root_batch_hdr *bh = (struct d3d12_w_cl_root_batch_hdr *)(rec + 1);
-            if (bh->count < D3D12_ROOT_BATCH_MAX && c->tape_len + 16U <= 131072U &&
-                cl_tape_ensure_extra(c, 16U)) {
-               rec = (struct px_ring_rec *)(c->tape + c->tape_last_off);
-               bh = (struct d3d12_w_cl_root_batch_hdr *)(rec + 1);
-               struct d3d12_w_root_batch_item *items = (struct d3d12_w_root_batch_item *)(bh + 1);
-               items[bh->count].root_idx = idx;
-               items[bh->count].kind = kind;
-               items[bh->count]._pad = pad;
-               items[bh->count].val = val;
-               bh->count++;
-               rec->payload_len += 16U;
-               rec->rec_size += 16U;
-               c->tape_len += 16U;
-               return true;
-            }
-         } else if (cl_single_root_kind(rec->opcode, true, &old_kind)) {
-            if (c->tape_len + 24U <= 131072U && cl_tape_ensure_extra(c, 24U)) {
-               rec = (struct px_ring_rec *)(c->tape + c->tape_last_off);
-               struct d3d12_w_cl_root_u64 old;
-               memcpy(&old, rec + 1, sizeof(old));
-               rec->opcode = D3D12_OP_CL_SET_COMP_ROOT_BATCH;
-               rec->payload_len = 48U;
-               rec->rec_size = 64U;
-               struct d3d12_w_cl_root_batch_hdr *bh = (struct d3d12_w_cl_root_batch_hdr *)(rec + 1);
-               bh->cl = old.cl;
-               bh->count = 2U;
-               bh->_pad = 0;
-               struct d3d12_w_root_batch_item *items = (struct d3d12_w_root_batch_item *)(bh + 1);
-               items[0].root_idx = old.root_idx;
-               items[0].kind = old_kind;
-               items[0]._pad = 0;
-               items[0].val = old.val;
-               items[1].root_idx = idx;
-               items[1].kind = kind;
-               items[1]._pad = pad;
-               items[1].val = val;
-               c->tape_len += 24U;
-               return true;
-            }
-         } else if (rec->opcode == D3D12_OP_CL_SET_COMP_32C &&
-                    rec->payload_len >= sizeof(struct d3d12_w_cl_root_32c)) {
-            struct d3d12_w_cl_root_32c oldc;
-            memcpy(&oldc, rec + 1, sizeof(oldc));
-            if (oldc.dst_off <= 0xFFFFU && c->tape_len + 24U <= 131072U &&
-                cl_tape_ensure_extra(c, 24U)) {
-               rec = (struct px_ring_rec *)(c->tape + c->tape_last_off);
-               rec->opcode = D3D12_OP_CL_SET_COMP_ROOT_BATCH;
-               rec->payload_len = 48U;
-               rec->rec_size = 64U;
-               struct d3d12_w_cl_root_batch_hdr *bh = (struct d3d12_w_cl_root_batch_hdr *)(rec + 1);
-               bh->cl = oldc.cl;
-               bh->count = 2U;
-               bh->_pad = 0;
-               struct d3d12_w_root_batch_item *items = (struct d3d12_w_root_batch_item *)(bh + 1);
-               items[0].root_idx = oldc.root_idx;
-               items[0].kind = D3D12_ROOT_KIND_32C;
-               items[0]._pad = (uint16_t)oldc.dst_off;
-               items[0].val = (uint64_t)oldc.src_data;
-               items[1].root_idx = idx;
-               items[1].kind = kind;
-               items[1]._pad = pad;
-               items[1].val = val;
-               c->tape_len += 24U;
-               return true;
-            }
-         }
-      }
-   }
-   return false;
-}
 static void cl_emit_root_u64(struct px_cmd_list *c, bool is_comp, uint32_t single_op,
                              uint16_t kind, UINT idx, uint64_t val) {
    if (!is_comp && cl_can_fuse_gfx(c)) {
       cl_stage_gfx_root_item(c, idx, kind, 0U, val);
       return;
    }
-   if (is_comp && cl_try_append_comp_root_item(c, idx, kind, 0U, val))
+   if (is_comp && cl_can_fuse_comp(c)) {
+      cl_stage_comp_root_item(c, idx, kind, 0U, val);
       return;
+   }
    struct d3d12_w_cl_root_u64 *a = cl_tape_alloc(c, single_op, sizeof(*a));
    if (a) { a->cl = c->remote; a->root_idx = idx; a->_pad = 0; a->val = val; }
 }
@@ -606,8 +674,10 @@ static void STDMETHODCALLTYPE cl_SetGraphicsRootDescTable(ID3D12GraphicsCommandL
 }
 static void STDMETHODCALLTYPE cl_SetComputeRoot32C(ID3D12GraphicsCommandList10 *This, UINT idx, UINT v, UINT off) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
-   if (off <= 0xFFFFU && cl_try_append_comp_root_item(c, idx, D3D12_ROOT_KIND_32C, (uint16_t)off, (uint64_t)v))
+   if (off <= 0xFFFFU && cl_can_fuse_comp(c)) {
+      cl_stage_comp_root_item(c, idx, D3D12_ROOT_KIND_32C, (uint16_t)off, (uint64_t)v);
       return;
+   }
    struct d3d12_w_cl_root_32c *a = cl_tape_alloc(c, D3D12_OP_CL_SET_COMP_32C, sizeof(*a));
    if (a) { a->cl = c->remote; a->root_idx = idx; a->src_data = v; a->dst_off = off; a->_pad = 0; }
 }
@@ -622,35 +692,21 @@ static void STDMETHODCALLTYPE cl_SetGraphicsRoot32C(ID3D12GraphicsCommandList10 
 }
 static void STDMETHODCALLTYPE cl_SetComputeRoot32Cs(ID3D12GraphicsCommandList10 *This, UINT idx, UINT n, const void *d, UINT off) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
-   if (n > 0 && n <= 16U && d && off + n <= 0xFFFFU) {
+   if (n > 0 && n <= 16U && d && off + n <= 0xFFFFU && cl_can_fuse_comp(c)) {
+      cl_prepare_comp_stage(c);
+      uint32_t need = (n + 1U) >> 1;
+      if ((uint32_t)c->cpend_n_roots + need > D3D12_ROOT_BATCH_MAX)
+         cl_flush_pend_comp(c);
       const uint32_t *u = (const uint32_t *)d;
       UINT i = 0;
-      bool all_ok = true;
-      while (i < n) {
-         if (i + 2U <= n) {
-            uint64_t pair = (uint64_t)u[i] | ((uint64_t)u[i + 1U] << 32);
-            if (!cl_try_append_comp_root_item(c, idx, D3D12_ROOT_KIND_32C2, (uint16_t)(off + i), pair)) {
-               all_ok = false; break;
-            }
-            i += 2U;
-         } else {
-            if (!cl_try_append_comp_root_item(c, idx, D3D12_ROOT_KIND_32C, (uint16_t)(off + i), (uint64_t)u[i])) {
-               all_ok = false; break;
-            }
-            i += 1U;
-         }
+      while (i + 2U <= n) {
+         uint64_t pair = (uint64_t)u[i] | ((uint64_t)u[i + 1U] << 32);
+         cl_stage_comp_root_item(c, idx, D3D12_ROOT_KIND_32C2, (uint16_t)(off + i), pair);
+         i += 2U;
       }
-      if (all_ok) return;
-      if (i < n) {
-         uint32_t rem = n - i;
-         uint32_t sz = (uint32_t)(sizeof(struct d3d12_w_cl_root_32cs) + (size_t)rem * 4U);
-         uint8_t *p = cl_tape_alloc(c, D3D12_OP_CL_SET_COMP_32CS, sz);
-         if (!p) return;
-         struct d3d12_w_cl_root_32cs *a = (struct d3d12_w_cl_root_32cs *)p;
-         a->cl = c->remote; a->root_idx = idx; a->num_vals = rem; a->dst_off = off + i; a->_pad = 0;
-         memcpy(p + sizeof(*a), u + i, (size_t)rem * 4U);
-         return;
-      }
+      if (i < n)
+         cl_stage_comp_root_item(c, idx, D3D12_ROOT_KIND_32C, (uint16_t)(off + i), (uint64_t)u[i]);
+      return;
    }
    uint32_t sz = (uint32_t)(sizeof(struct d3d12_w_cl_root_32cs) + (size_t)n * 4U);
    uint8_t *p = cl_tape_alloc(c, D3D12_OP_CL_SET_COMP_32CS, sz);
@@ -704,6 +760,7 @@ static void STDMETHODCALLTYPE cl_SetGraphicsRootUAV(ID3D12GraphicsCommandList10 
 static void STDMETHODCALLTYPE cl_IASetIndexBuffer(ID3D12GraphicsCommandList10 *This, const D3D12_INDEX_BUFFER_VIEW *ib) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
    if (cl_can_fuse_gfx(c)) {
+      cl_prepare_gfx_stage(c);
       if (ib && ib->SizeInBytes) {
          c->pend_ib.buf_loc = ib->BufferLocation;
          c->pend_ib.size_bytes = ib->SizeInBytes;
@@ -724,6 +781,7 @@ static void STDMETHODCALLTYPE cl_IASetVertexBuffers(ID3D12GraphicsCommandList10 
    if (n == 0 || !vbs) return;
    struct px_cmd_list *c = (struct px_cmd_list *)This;
    if (cl_can_fuse_gfx(c) && slot + n <= D3D12_GFX_PACK_MAX_VBS) {
+      cl_prepare_gfx_stage(c);
       memcpy(&c->pend_vbs[slot], vbs, (size_t)n * sizeof(D3D12_VERTEX_BUFFER_VIEW));
       c->pend_vb_mask |= (uint16_t)(((1U << n) - 1U) << slot);
       c->pend_flags |= D3D12_GFX_PACK_DIRTY;
@@ -861,6 +919,13 @@ static void STDMETHODCALLTYPE cl_ExecuteIndirect(ID3D12GraphicsCommandList10 *Th
    uint64_t cs_h = cs ? ((struct px_simple_obj *)cs)->remote : 0ULL;
    uint64_t arg_h = get_res_remote(arg);
    uint64_t cnt_h = get_res_remote(cnt);
+   if (c->cpend_flags != 0) {
+      struct d3d12_w_gfx_pack_exec_ind ei = {
+         cs_h, maxc, 0U, arg_h, aoff, cnt_h, coff
+      };
+      cl_emit_comp_pack(c, D3D12_COMP_PACK_ACT_EXEC_IND, &ei, sizeof(ei));
+      return;
+   }
    if (c->pend_flags != 0) {
       struct d3d12_w_gfx_pack_exec_ind ei = {
          cs_h, maxc, 0U, arg_h, aoff, cnt_h, coff
@@ -1017,6 +1082,8 @@ static void STDMETHODCALLTYPE cl_CopyRTAS(ID3D12GraphicsCommandList10 *This, D3D
 }
 static void STDMETHODCALLTYPE cl_SetPipelineState1(ID3D12GraphicsCommandList10 *This, ID3D12StateObject *so) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   c->cur_pso = 0ULL;
+   c->cur_comp_rs = 0ULL;
    struct d3d12_w_cl_set_obj *a = cl_tape_alloc(c, D3D12_OP_CL_SET_PSO1, sizeof(*a));
    if (a) { a->cl = c->remote; a->obj = get_so_remote(so); }
 }
@@ -1052,6 +1119,7 @@ static void STDMETHODCALLTYPE cl_Barrier(ID3D12GraphicsCommandList10 *This, UINT
 }
 static void STDMETHODCALLTYPE cl_OMSetStencilFB(ID3D12GraphicsCommandList10 *This, UINT f, UINT b) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   c->cur_stencil_valid = false;
    struct d3d12_w_cl_u32_pair *a = cl_tape_alloc(c, D3D12_OP_CL_OM_STENCIL_FB, sizeof(*a));
    if (a) { a->cl = c->remote; a->a = f; a->b = b; }
 }
@@ -1401,6 +1469,7 @@ static HRESULT STDMETHODCALLTYPE dev_CreateCommandList(ID3D12Device14 *This, UIN
    struct px_cmd_list *c = calloc(1, sizeof(*c));
    c->iface.lpVtbl = &g_cl_vtbl; c->ext_iface.lpVtbl = &g_clext_vtbl; c->ref = 1; c->remote = clh; c->dev = d; c->type = type;
    c->is_open = true;
+   cl_reset_tracked_state(c, pso_h);
    if (pa) { ID3D12CommandAllocator_AddRef(al); c->cur_alloc = pa; }
    c->ring_slot = pa ? pa->ring_slot : ((uint32_t)(InterlockedIncrement(&d->next_ring_slot) - 1) % active_cmd_slots());
    if (pa && is_multiring()) InterlockedOr(&pa->used_slot_mask, (LONG)(1U << c->ring_slot));
@@ -1503,25 +1572,37 @@ static void STDMETHODCALLTYPE dev_CreateCBV(ID3D12Device14 *This, const D3D12_CO
    vm_ring_write(D3D12_CTRL_RING_SLOT, D3D12_OP_CREATE_CBV, &rq, sizeof(rq));
 }
 static void STDMETHODCALLTYPE dev_CreateSRV(ID3D12Device14 *This, ID3D12Resource *res, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
-   struct d3d12_w_create_srv_req rq; memset(&rq, 0, sizeof(rq));
-   rq.dev_handle = ((struct px_device *)This)->remote; rq.res_handle = get_res_remote(res); rq.cpu_dest = dest.ptr;
-   if (desc) { rq.has_desc = 1; memcpy(rq.desc_bytes, desc, sizeof(*desc)); }
+   uint64_t dev_h = ((struct px_device *)This)->remote;
+   uint64_t res_h = get_res_remote(res);
    if (g_sync_mode == 3) {
       uint32_t um = (uint32_t)InterlockedExchange(&g_uav_clear_dirty_slots, 0);
       if (um != 0) {
+         struct d3d12_w_create_srv_req rq; memset(&rq, 0, sizeof(rq));
+         rq.dev_handle = dev_h; rq.res_handle = res_h; rq.cpu_dest = dest.ptr;
+         if (desc) { rq.has_desc = 1; memcpy(rq.desc_bytes, desc, sizeof(*desc)); }
          vm_ring_write_wait(D3D12_CTRL_RING_SLOT, D3D12_OP_CREATE_SRV, &rq, sizeof(rq), um);
          InterlockedIncrement64(&g_ctrl_ring_gen);
          return;
       }
    }
+   if (is_ctrl_batched() && ensure_unix() == 0) {
+      ctrl_tape_coalesce_create_srv(dev_h, res_h, dest.ptr, desc);
+      return;
+   }
+   struct d3d12_w_create_srv_req rq; memset(&rq, 0, sizeof(rq));
+   rq.dev_handle = dev_h; rq.res_handle = res_h; rq.cpu_dest = dest.ptr;
+   if (desc) { rq.has_desc = 1; memcpy(rq.desc_bytes, desc, sizeof(*desc)); }
    vm_ring_write(D3D12_CTRL_RING_SLOT, D3D12_OP_CREATE_SRV, &rq, sizeof(rq));
 }
 static void STDMETHODCALLTYPE dev_CreateUAV(ID3D12Device14 *This, ID3D12Resource *res, ID3D12Resource *cnt, const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
-   struct d3d12_w_create_uav_req rq; memset(&rq, 0, sizeof(rq));
-   rq.dev_handle = ((struct px_device *)This)->remote; rq.res_handle = get_res_remote(res); rq.counter_handle = get_res_remote(cnt); rq.cpu_dest = dest.ptr;
-   if (desc) { rq.has_desc = 1; memcpy(rq.desc_bytes, desc, sizeof(*desc)); }
+   uint64_t dev_h = ((struct px_device *)This)->remote;
+   uint64_t res_h = get_res_remote(res);
+   uint64_t cnt_h = get_res_remote(cnt);
    D3D12_UAV_INFO *dst_info = tls_get_capture_uav();
-   if (dst_info) {
+   if (__builtin_expect(dst_info != NULL, 0)) {
+      struct d3d12_w_create_uav_req rq; memset(&rq, 0, sizeof(rq));
+      rq.dev_handle = dev_h; rq.res_handle = res_h; rq.counter_handle = cnt_h; rq.cpu_dest = dest.ptr;
+      if (desc) { rq.has_desc = 1; memcpy(rq.desc_bytes, desc, sizeof(*desc)); }
       tls_set_capture_uav(NULL);
       vm_ring_drain(1U << D3D12_CTRL_RING_SLOT);
       D3D12_UAV_INFO cap; memset(&cap, 0, sizeof(cap));
@@ -1534,11 +1615,21 @@ static void STDMETHODCALLTYPE dev_CreateUAV(ID3D12Device14 *This, ID3D12Resource
    if (g_sync_mode == 3) {
       uint32_t um = (uint32_t)InterlockedExchange(&g_uav_clear_dirty_slots, 0);
       if (um != 0) {
+         struct d3d12_w_create_uav_req rq; memset(&rq, 0, sizeof(rq));
+         rq.dev_handle = dev_h; rq.res_handle = res_h; rq.counter_handle = cnt_h; rq.cpu_dest = dest.ptr;
+         if (desc) { rq.has_desc = 1; memcpy(rq.desc_bytes, desc, sizeof(*desc)); }
          vm_ring_write_wait(D3D12_CTRL_RING_SLOT, D3D12_OP_CREATE_UAV, &rq, sizeof(rq), um);
          InterlockedIncrement64(&g_ctrl_ring_gen);
          return;
       }
    }
+   if (is_ctrl_batched() && ensure_unix() == 0) {
+      ctrl_tape_coalesce_create_uav(dev_h, res_h, cnt_h, dest.ptr, desc);
+      return;
+   }
+   struct d3d12_w_create_uav_req rq; memset(&rq, 0, sizeof(rq));
+   rq.dev_handle = dev_h; rq.res_handle = res_h; rq.counter_handle = cnt_h; rq.cpu_dest = dest.ptr;
+   if (desc) { rq.has_desc = 1; memcpy(rq.desc_bytes, desc, sizeof(*desc)); }
    vm_ring_write(D3D12_CTRL_RING_SLOT, D3D12_OP_CREATE_UAV, &rq, sizeof(rq));
 }
 static void STDMETHODCALLTYPE dev_CreateRTV(ID3D12Device14 *This, ID3D12Resource *res, const D3D12_RENDER_TARGET_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
