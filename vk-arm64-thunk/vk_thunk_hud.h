@@ -56,10 +56,17 @@ void                  nvk_thunk_hud_set_mode(struct nvk_thunk_hud *hud,
                                              bool enabled, const char *corner_str);
 void                  nvk_thunk_hud_set_tags(struct nvk_thunk_hud *hud,
                                              const char *tags);
+void                  nvk_thunk_hud_set_render_info(struct nvk_thunk_hud *hud,
+                                                    uint32_t render_w, uint32_t render_h,
+                                                    uint32_t output_w, uint32_t output_h,
+                                                    bool fg_active);
 void                  nvk_thunk_hud_destroy(struct nvk_thunk_hud *hud);
 
 /* Lock-free ~15 ns per-frame timestamp capture on the present thread. */
 void                  nvk_thunk_hud_record_frame(struct nvk_thunk_hud *hud);
+/* Record pre-framegen native rendered frame count delta (0 on generated frames, >=1 on real frames). */
+void                  nvk_thunk_hud_record_base_frame(struct nvk_thunk_hud *hud,
+                                                      uint32_t frame_delta);
 
 /* Composite cached HUD texture inside an already-open MTLRenderCommandEncoder
  * (zero extra render passes on packed YCoCg422 path). */

@@ -330,6 +330,13 @@ struct thunk_swapchain {
    uint64_t                    last_sleep_ns;
    VkLatencyTimingsFrameReportNV latency_reports[64];
    uint32_t                    latency_count;
+   uint64_t                    fg_sim_starts;
+   uint64_t                    fg_oob_presents;
+   uint64_t                    prev_fg_sim_starts;
+   uint64_t                    prev_fg_oob_presents;
+   uint64_t                    fg_base_seq;
+   uint32_t                    fg_sim_hold;
+   uint32_t                    fg_oob_hold;
 };
 #define THUNK_SWAPCHAIN_MAGIC 0x5448535743484E31ULL
 
@@ -3978,9 +3985,25 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkQueuePresentKHR(
          }
          uint32_t wsi_fl = (q->dev && q->dev->conn && q->dev->conn->is_helper_exe)
             ? NVK_WSI_FLAG_HELPER_APP : 0U;
-         nvk_thunk_metal_blit_and_present_flags(sc->mtl, sc->staging_cpus[img_idx], sc->mtl_bufs[img_idx],
-                                                sc->width, sc->height, sc->row_pitch,
-                                                sc->packed_422 ? 1U : 0U, sc->is_srgb, wsi_fl);
+         uint64_t base_seq = 0ULL;
+         pthread_mutex_lock(&sc->present_lock);
+         uint64_t d_sim = sc->fg_sim_starts - sc->prev_fg_sim_starts;
+         uint64_t d_oob = sc->fg_oob_presents - sc->prev_fg_oob_presents;
+         sc->prev_fg_sim_starts = sc->fg_sim_starts;
+         sc->prev_fg_oob_presents = sc->fg_oob_presents;
+         if (d_sim > 0ULL) sc->fg_sim_hold = 16U;
+         else if (sc->fg_sim_hold > 0U) sc->fg_sim_hold--;
+         if (d_oob > 0ULL) sc->fg_oob_hold = 30U;
+         else if (sc->fg_oob_hold > 0U) sc->fg_oob_hold--;
+         if (sc->fg_oob_hold > 0U) wsi_fl |= NVK_WSI_FLAG_GUEST_FG_ACTIVE;
+         uint64_t d_base = (sc->fg_sim_hold > 0U) ? d_sim : ((d_oob > 0ULL) ? 0ULL : 1ULL);
+         sc->fg_base_seq += d_base;
+         base_seq = sc->fg_base_seq;
+         pthread_mutex_unlock(&sc->present_lock);
+         nvk_thunk_metal_blit_and_present_telemetry(sc->mtl, sc->staging_cpus[img_idx], sc->mtl_bufs[img_idx],
+                                                    sc->width, sc->height, sc->row_pitch,
+                                                    sc->packed_422 ? 1U : 0U, sc->is_srgb, wsi_fl,
+                                                    sc->width, sc->height, base_seq);
       }
       if (res == VK_SUCCESS && pid_info && pid_info->pPresentIds && i < pid_info->swapchainCount) {
          uint64_t pid = pid_info->pPresentIds[i];
@@ -4136,7 +4159,7 @@ static VKAPI_ATTR void VKAPI_CALL thunk_vkSetLatencyMarkerNV(
       if (sc->latency_count < 64U) sc->latency_count++;
    }
    switch (pLatencyMarkerInfo->marker) {
-   case VK_LATENCY_MARKER_SIMULATION_START_NV:                rep->simStartTimeUs = now_us; break;
+   case VK_LATENCY_MARKER_SIMULATION_START_NV:                rep->simStartTimeUs = now_us; sc->fg_sim_starts++; break;
    case VK_LATENCY_MARKER_SIMULATION_END_NV:                  rep->simEndTimeUs = now_us; break;
    case VK_LATENCY_MARKER_RENDERSUBMIT_START_NV:              rep->renderSubmitStartTimeUs = now_us; break;
    case VK_LATENCY_MARKER_RENDERSUBMIT_END_NV:                rep->renderSubmitEndTimeUs = now_us; break;
@@ -4145,7 +4168,7 @@ static VKAPI_ATTR void VKAPI_CALL thunk_vkSetLatencyMarkerNV(
    case VK_LATENCY_MARKER_INPUT_SAMPLE_NV:                    rep->inputSampleTimeUs = now_us; break;
    case VK_LATENCY_MARKER_OUT_OF_BAND_RENDERSUBMIT_START_NV:  rep->driverStartTimeUs = now_us; break;
    case VK_LATENCY_MARKER_OUT_OF_BAND_RENDERSUBMIT_END_NV:    rep->driverEndTimeUs = now_us; break;
-   case VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV:       rep->osRenderQueueStartTimeUs = now_us; break;
+   case VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV:       rep->osRenderQueueStartTimeUs = now_us; sc->fg_oob_presents++; break;
    case VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_END_NV:         rep->osRenderQueueEndTimeUs = now_us; break;
    default: break;
    }

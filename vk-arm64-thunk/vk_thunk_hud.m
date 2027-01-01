@@ -67,8 +67,8 @@ typedef CFStringRef (*pfn_IOReportStateGetNameForIndex)(CFDictionaryRef, int32_t
 typedef int64_t (*pfn_IOReportStateGetResidency)(CFDictionaryRef, int32_t);
 
 /* Logical dimensions (rendered at 2x Retina backing for razor-sharp typography) */
-#define HUD_LOGICAL_W   236U
-#define HUD_LOGICAL_H   468U
+#define HUD_LOGICAL_W   248U
+#define HUD_LOGICAL_H   514U
 #define HUD_SCALE_BACK  2U
 #define HUD_TEX_W       (HUD_LOGICAL_W * HUD_SCALE_BACK)
 #define HUD_TEX_H       (HUD_LOGICAL_H * HUD_SCALE_BACK)
@@ -132,13 +132,21 @@ struct nvk_thunk_hud {
    bool                       gpu_shm_ref_taken;
    os_unfair_lock             meta_lock;
    char                       api_name[24];
-   char                       tags[40];
+   char                       tags[48];
+   uint32_t                   render_w;
+   uint32_t                   render_h;
+   uint32_t                   output_w;
+   uint32_t                   output_h;
+   bool                       fg_active;
 
-   /* Per-frame timing ring buffer (guarded by ft_lock so both cb0 and Mac-FG cb1 record safely) */
+   /* Per-frame timing ring buffers (guarded by ft_lock so both cb0 and Mac-FG cb1 record safely) */
    os_unfair_lock             ft_lock;
    uint64_t                   last_frame_ns;
    uint32_t                   ft_ring_us[HUD_FT_RING_N];
    volatile uint32_t          ft_head;
+   uint64_t                   last_base_frame_ns;
+   uint32_t                   base_ft_ring_us[HUD_FT_RING_N];
+   volatile uint32_t          base_ft_head;
 
    /* Background worker state */
    pthread_t                  worker;
@@ -688,6 +696,31 @@ static void hud_render_bitmap(struct nvk_thunk_hud *hud) {
          if (hud->graph_cnt < HUD_GRAPH_N) hud->graph_cnt++;
       }
 
+      /* 1b. Compute pre-upscale / pre-framegen native rendered FPS & frametime */
+      uint32_t b_head = __atomic_load_n(&hud->base_ft_head, __ATOMIC_ACQUIRE);
+      uint32_t b_avail = (b_head < HUD_FT_RING_N) ? b_head : HUD_FT_RING_N;
+      uint64_t b_sum_recent = 0;
+      uint32_t b_cnt_recent = 0;
+      uint32_t b_last_us = 0;
+      for (uint32_t i = 0; i < b_avail; i++) {
+         uint32_t idx = (b_head - 1U - i) & HUD_FT_RING_M;
+         uint32_t dt = hud->base_ft_ring_us[idx];
+         if (dt < 100U) dt = 100U;
+         if (dt > 500000U) dt = 500000U;
+         if (i == 0) b_last_us = dt;
+         if (b_sum_recent < 500000ULL) {
+            b_sum_recent += dt;
+            b_cnt_recent++;
+         } else {
+            break;
+         }
+      }
+      double base_fps = (b_cnt_recent > 0 && b_sum_recent > 0)
+         ? ((double)b_cnt_recent * 1e6 / (double)b_sum_recent) : cur_fps;
+      float base_ft_ms = (b_cnt_recent > 0)
+         ? (float)((double)b_sum_recent / (double)b_cnt_recent * 0.001)
+         : ((b_avail > 0) ? ((float)b_last_us * 0.001f) : ft_ms);
+
       /* 2. Read GPU SHM */
       struct nv_hud_gpu_stats gs;
       memset(&gs, 0, sizeof(gs));
@@ -805,24 +838,61 @@ static void hud_render_bitmap(struct nvk_thunk_hud *hud) {
 
       y -= 10.0;
 
-      /* ---- API / FPS / FRAMETIME SECTION ---- */
-      char hdr_line[80];
+      /* ---- API / RESOLUTION / FPS / FRAMETIME SECTION ---- */
+      char hdr_line[96];
+      uint32_t rw = 0, rh = 0, ow = 0, oh = 0;
+      bool fg_on = false;
       os_unfair_lock_lock(&hud->meta_lock);
       const char *api_s = hud->api_name[0] ? hud->api_name : "D3D12";
       if (hud->tags[0])
          snprintf(hdr_line, sizeof(hdr_line), "%s \xC2\xB7 %s", api_s, hud->tags);
       else
          strlcpy(hdr_line, api_s, sizeof(hdr_line));
+      rw = hud->render_w;
+      rh = hud->render_h;
+      ow = hud->output_w;
+      oh = hud->output_h;
+      fg_on = hud->fg_active;
       os_unfair_lock_unlock(&hud->meta_lock);
-      hud_draw_text(cg, hud->font_hdr, hdr_line, lx, y, false, gr_r, gr_g, gr_b, 0.95);
-      y -= 26.0;
 
-      /* FPS (crisp white) */
+      /* Keep base_fps locked 1:1 with cur_fps when no frame generation is active */
+      bool show_fg_split = fg_on || (cur_fps > 1.0 && fabs(cur_fps - base_fps) >= 2.0);
+      if (!show_fg_split || b_avail == 0) {
+         base_fps = cur_fps;
+         base_ft_ms = ft_ms;
+      }
+
+      hud_draw_text(cg, hud->font_hdr, hdr_line, lx, y, false, gr_r, gr_g, gr_b, 0.95);
+      y -= 18.0;
+
+      /* Native rendered resolution -> output resolution (or 1:1 native) */
+      hud_draw_text(cg, hud->font_small, "RENDER", lx, y, false, gn_r, gn_g, gn_b, 1.0);
+      if (rw > 0 && rh > 0 && ow > 0 && oh > 0) {
+         if (rw != ow || rh != oh)
+            snprintf(vbuf, sizeof(vbuf), "%u\xC3\x97%u \xE2\x86\x92 %u\xC3\x97%u", rw, rh, ow, oh);
+         else
+            snprintf(vbuf, sizeof(vbuf), "%u\xC3\x97%u (1:1)", rw, rh);
+      } else {
+         strlcpy(vbuf, "--", sizeof(vbuf));
+      }
+      CTFontRef res_font = (hud_measure_text(hud->font_small, vbuf) > (rx - lx - 58.0))
+         ? hud->font_hdr : hud->font_small;
+      hud_draw_text(cg, res_font, vbuf, rx, y, true, yl_r, yl_g, yl_b, 1.0);
+      y -= 25.0;
+
+      /* Final presented FPS (crisp white) */
       hud_draw_text(cg, hud->font_big, "FPS", lx, y, false, gn_r, gn_g, gn_b, 1.0);
       snprintf(vbuf, sizeof(vbuf), "%.0f", cur_fps);
       hud_draw_text(cg, hud->font_big, vbuf, val_rx, y, true, 1.0, 1.0, 1.0, 1.0);
       hud_draw_text(cg, hud->font_unit, "FPS", unit_lx, y + 10.0, false, gn_r, gn_g, gn_b, 1.0);
-      y -= 26.0;
+      y -= 23.0;
+
+      /* Pre-upscale / pre-framegen native rendered FPS (bright yellow) */
+      hud_draw_text(cg, hud->font_row, "NATIVE", lx, y, false, gn_r, gn_g, gn_b, 1.0);
+      snprintf(vbuf, sizeof(vbuf), "%.0f", base_fps);
+      hud_draw_text(cg, hud->font_val, vbuf, val_rx, y, true, yl_r, yl_g, yl_b, 1.0);
+      hud_draw_text(cg, hud->font_unit, "FPS", unit_lx, y + 5.0, false, gn_r, gn_g, gn_b, 1.0);
+      y -= 25.0;
 
       /* AVG (silver-grey) */
       hud_draw_text(cg, hud->font_big, "AVG", lx, y, false, gn_r, gn_g, gn_b, 1.0);
@@ -838,9 +908,12 @@ static void hud_render_bitmap(struct nvk_thunk_hud *hud) {
       hud_draw_text(cg, hud->font_unit, "FPS", unit_lx, y + 10.0, false, gn_r, gn_g, gn_b, 1.0);
       y -= 18.0;
 
-      /* Frametime label + ms */
+      /* Frametime label + ms (shows native frametime in parens when FG is active) */
       hud_draw_text(cg, hud->font_small, "Frametime", lx, y, false, gn_r, gn_g, gn_b, 1.0);
-      snprintf(vbuf, sizeof(vbuf), "%.1f ms", (double)ft_ms);
+      if (show_fg_split)
+         snprintf(vbuf, sizeof(vbuf), "%.1f ms (%.1f ms)", (double)ft_ms, (double)base_ft_ms);
+      else
+         snprintf(vbuf, sizeof(vbuf), "%.1f ms", (double)ft_ms);
       hud_draw_text(cg, hud->font_small, vbuf, rx, y, true, gn_r, gn_g, gn_b, 1.0);
 
       /* Live frametime sparkline graph at the bottom */
@@ -1059,6 +1132,7 @@ void nvk_thunk_hud_set_mode(struct nvk_thunk_hud *hud, bool enabled, const char 
    if (enabled && !prev && hud->worker_started) {
       os_unfair_lock_lock(&hud->ft_lock);
       hud->last_frame_ns = 0;
+      hud->last_base_frame_ns = 0;
       os_unfair_lock_unlock(&hud->ft_lock);
       pthread_mutex_lock(&hud->mtx);
       pthread_cond_broadcast(&hud->cv);
@@ -1070,6 +1144,20 @@ void nvk_thunk_hud_set_tags(struct nvk_thunk_hud *hud, const char *tags) {
    if (!hud) return;
    os_unfair_lock_lock(&hud->meta_lock);
    strlcpy(hud->tags, tags ? tags : "", sizeof(hud->tags));
+   os_unfair_lock_unlock(&hud->meta_lock);
+}
+
+void nvk_thunk_hud_set_render_info(struct nvk_thunk_hud *hud,
+                                   uint32_t render_w, uint32_t render_h,
+                                   uint32_t output_w, uint32_t output_h,
+                                   bool fg_active) {
+   if (!hud) return;
+   os_unfair_lock_lock(&hud->meta_lock);
+   hud->render_w = render_w;
+   hud->render_h = render_h;
+   hud->output_w = output_w;
+   hud->output_h = output_h;
+   hud->fg_active = fg_active;
    os_unfair_lock_unlock(&hud->meta_lock);
 }
 
@@ -1142,6 +1230,30 @@ void nvk_thunk_hud_record_frame(struct nvk_thunk_hud *hud) {
    }
    if (now > hud->last_frame_ns)
       hud->last_frame_ns = now;
+   os_unfair_lock_unlock(&hud->ft_lock);
+}
+
+void nvk_thunk_hud_record_base_frame(struct nvk_thunk_hud *hud, uint32_t frame_delta) {
+   if (__builtin_expect(!hud || frame_delta == 0U ||
+                        !__atomic_load_n(&hud->enabled, __ATOMIC_RELAXED), 1))
+      return;
+   if (frame_delta > 8U) frame_delta = 8U;
+   uint64_t now = hud_now_ns();
+   os_unfair_lock_lock(&hud->ft_lock);
+   if (hud->last_base_frame_ns != 0 && now > hud->last_base_frame_ns) {
+      uint64_t dt_us = (now - hud->last_base_frame_ns) / 1000ULL;
+      if (dt_us > 0 && dt_us < 2000000ULL) {
+         uint32_t per_us = (uint32_t)(dt_us / (uint64_t)frame_delta);
+         if (per_us < 100U) per_us = 100U;
+         uint32_t h = __atomic_load_n(&hud->base_ft_head, __ATOMIC_RELAXED);
+         for (uint32_t i = 0; i < frame_delta; i++) {
+            hud->base_ft_ring_us[(h + i) & HUD_FT_RING_M] = per_us;
+         }
+         __atomic_store_n(&hud->base_ft_head, h + frame_delta, __ATOMIC_RELEASE);
+      }
+   }
+   if (now > hud->last_base_frame_ns)
+      hud->last_base_frame_ns = now;
    os_unfair_lock_unlock(&hud->ft_lock);
 }
 

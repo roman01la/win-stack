@@ -69,7 +69,7 @@ python3 tests/run_dx.py nvofapi
 # Launch a specific Steam appid
 ./sikarugir-rtx5070 --steam-app 1643320
 
-# Optional HUD (final post-FG FPS for both NVIDIA DLSS FG and Apple Mac-FG + game/wineserver RAM),
+# Optional HUD (native render resolution + pre-FG native FPS + final post-FG FPS + game/wineserver RAM),
 # MetalFX SpatialScaler upscaling, and Mac-side 2x optical-flow FG:
 NV_HUD=1 NVGPU_METALFX_UPSCALE=1 ./sikarugir-rtx5070 --steam-app 1091500
 NV_HUD=1 NVGPU_MAC_FG=1 ./sikarugir-rtx5070 --steam-app 1449560
@@ -80,7 +80,7 @@ NV_HUD=1 NVGPU_MAC_FG=1 ./sikarugir-rtx5070 --steam-app 1449560
 | Variable | Default | Description |
 | --- | --- | --- |
 | `NV_GLCACHE_FILE` | auto per-game (`~/.cache/nvidia-linux-icd/glcache_<slug>.pack`) | Explicit override for the persistent NVIDIA `GLCache` + `vkd3d-proton` shader cache pack |
-| `NV_HUD` | unset (`off`) | Set `1`, `tl`, `tr`, `bl`, or `br` to enable the zero-RTX-cost Metal overlay (final post-FG FPS + active tags + game/`wineserver` RAM); also live-configurable via `~/.config/nvgpu/settings.conf` / `NVGPU Monitor.app` |
+| `NV_HUD` | unset (`off`) | Set `1`, `tl`, `tr`, `bl`, or `br` to enable the zero-RTX-cost Metal overlay (native render → output resolution, pre-FG `NATIVE` FPS + final post-FG `FPS`, active tags, GPU/CPU telemetry, and game/`wineserver` RAM); also live-configurable via `~/.config/nvgpu/settings.conf` / `NVGPU Monitor.app` |
 | `NVGPU_METALFX_UPSCALE` | `auto` | Set `auto` (sub-native → live Retina backing pixels), `dlss` (only when DLSS SR/RR is active), `2x`/float scale, `WxH`, or `0`/`off` |
 | `NVGPU_METALFX_CAS` / `NVGPU_CAS_SHARPEN` | `auto` | Set `auto` (`0.25` when DLSS SR/RR is active, `0.45` otherwise) or `0.0`..`1.0` |
 | `NVGPU_MAC_FG` | `auto` | Set `auto` (enables Apple Silicon 2× optical-flow FG for non-DLSS-FG games with refresh-ceiling hysteresis; respects in-game FG setting for DLSS-FG games), `1`/`on`, or `0`/`off` |

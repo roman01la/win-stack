@@ -780,6 +780,14 @@ struct buf_pool_quar {
 struct px_swapchain;
 struct px_heap;
 
+struct px_vp_cand {
+   uint16_t w;
+   uint16_t h;
+   uint32_t draws;
+};
+
+#define PX_DSV_VP_SLOTS 8U
+
 struct px_device {
    ID3D12Device14        iface;
    ID3D12DeviceExt5      ext_iface;
@@ -826,6 +834,9 @@ struct px_device {
    UINT64                ll_rep_pseq[64];
    UINT8                 ll_rep_gpu_done[64];
    UINT32                ll_rep_idx;
+   SRWLOCK               vp_lock;
+   struct px_vp_cand     frame_dsv_vps[PX_DSV_VP_SLOTS];
+   uint32_t              frame_dsv_total_draws;
 };
 
 struct px_blob {
@@ -986,6 +997,13 @@ struct px_cmd_list {
    bool                          cur_dbounds_valid;
    bool                          cur_vp1_valid;
    bool                          cur_sc1_valid;
+   bool                          cur_vp0_valid;
+   bool                          cur_has_dsv;
+   bool                          in_gfx_pipe;
+   int8_t                        cur_dsv_slot;
+   uint8_t                       dsv_vp_cnt;
+   D3D12_VIEWPORT                cur_vp0;
+   struct px_vp_cand             dsv_vps[PX_DSV_VP_SLOTS];
    struct d3d12_w_gfx_pack_ib    pend_ib;
    D3D12_VERTEX_BUFFER_VIEW      pend_vbs[D3D12_GFX_PACK_MAX_VBS];
    struct d3d12_w_root_batch_item pend_roots[D3D12_ROOT_BATCH_MAX];
@@ -1043,7 +1061,8 @@ struct px_swapchain {
 };
 
 static void ll_on_present_complete(struct px_device *d, uint64_t present_seq);
-static void ll_fill_present_diag(struct px_device *d, struct d3d12_uop_metal_present_args *pa);
+static void ll_fill_present_diag(struct px_device *d, uint32_t sc_w, uint32_t sc_h,
+                                 struct d3d12_uop_metal_present_args *pa);
 
 /* Forward vtable declarations */
 static const ID3D12Device14Vtbl                g_dev_vtbl;
@@ -2410,7 +2429,7 @@ static HRESULT STDMETHODCALLTYPE sc_Present(IDXGIVkSwapChain1 *This, UINT sync_i
       pa.packed_422 = sc->packed_422;
       pa.is_srgb = (sc->desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
                     sc->desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) ? 1U : 0U;
-      if (sc->queue && sc->queue->dev) ll_fill_present_diag(sc->queue->dev, &pa);
+      if (sc->queue && sc->queue->dev) ll_fill_present_diag(sc->queue->dev, sc->width, sc->height, &pa);
       g_unix_disp(g_unix_handle, D3D12_UOP_METAL_PRESENT, &pa);
    }
    sc->present_count++;
@@ -2579,6 +2598,51 @@ static void STDMETHODCALLTYPE queue_ExecuteCommandLists(ID3D12CommandQueue *This
       cl_flush_tape(cl);
       cmd_slot_mask |= (1U << cl->ring_slot);
       hs[i] = cl->remote;
+   }
+   if (!q->is_oob && q->desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT && q->dev) {
+      bool any_vp = false;
+      for (UINT i = 0; i < n; i++) {
+         if (((struct px_cmd_list *)cls[i])->dsv_vp_cnt > 0) { any_vp = true; break; }
+      }
+      if (any_vp) {
+         struct px_device *dev = q->dev;
+         AcquireSRWLockExclusive(&dev->vp_lock);
+         for (UINT i = 0; i < n; i++) {
+            struct px_cmd_list *cl = (struct px_cmd_list *)cls[i];
+            for (uint32_t j = 0; j < cl->dsv_vp_cnt; j++) {
+               uint16_t vw = cl->dsv_vps[j].w, vh = cl->dsv_vps[j].h;
+               uint32_t dr = cl->dsv_vps[j].draws;
+               if (dr == 0) continue;
+               dev->frame_dsv_total_draws += dr;
+               uint32_t target = UINT32_MAX, min_idx = 0, min_dr = UINT32_MAX;
+               for (uint32_t k = 0; k < PX_DSV_VP_SLOTS; k++) {
+                  if (dev->frame_dsv_vps[k].w == vw && dev->frame_dsv_vps[k].h == vh) {
+                     target = k; break;
+                  }
+                  if (dev->frame_dsv_vps[k].draws == 0 && target == UINT32_MAX) {
+                     target = k;
+                  }
+                  if (dev->frame_dsv_vps[k].draws < min_dr) {
+                     min_dr = dev->frame_dsv_vps[k].draws; min_idx = k;
+                  }
+               }
+               if (target == UINT32_MAX) {
+                  if (dr > min_dr) {
+                     dev->frame_dsv_vps[min_idx].w = vw;
+                     dev->frame_dsv_vps[min_idx].h = vh;
+                     dev->frame_dsv_vps[min_idx].draws = dr;
+                  }
+               } else {
+                  dev->frame_dsv_vps[target].w = vw;
+                  dev->frame_dsv_vps[target].h = vh;
+                  dev->frame_dsv_vps[target].draws += dr;
+               }
+            }
+            cl->dsv_vp_cnt = 0;
+            cl->cur_dsv_slot = -1;
+         }
+         ReleaseSRWLockExclusive(&dev->vp_lock);
+      }
    }
    /* In single-FIFO mode (sync_mode==2), CL commands + QueueExec share slot 15 in
     * strict FIFO order: ZERO ring drain and ZERO sync RPC!

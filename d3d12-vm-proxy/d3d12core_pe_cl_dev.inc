@@ -20,6 +20,53 @@ static inline void cl_reset_tracked_state(struct px_cmd_list *c, uint64_t initia
    c->cur_dbounds_valid = false;
    c->cur_vp1_valid = false;
    c->cur_sc1_valid = false;
+   c->cur_vp0_valid = false;
+   c->cur_has_dsv = false;
+   c->in_gfx_pipe = false;
+   c->cur_dsv_slot = -1;
+   c->dsv_vp_cnt = 0;
+}
+
+static inline void cl_update_dsv_vp_slot(struct px_cmd_list *c) {
+   if (c->type != D3D12_COMMAND_LIST_TYPE_DIRECT || !c->cur_has_dsv || !c->cur_vp0_valid) {
+      c->cur_dsv_slot = -1;
+      return;
+   }
+   float fw = c->cur_vp0.Width, fh = c->cur_vp0.Height;
+   if (!(fw >= 160.0f && fh >= 90.0f && fw <= 16384.0f && fh <= 16384.0f)) {
+      c->cur_dsv_slot = -1;
+      return;
+   }
+   uint16_t vw = (uint16_t)(fw + 0.5f), vh = (uint16_t)(fh + 0.5f);
+   if (vw == vh) { /* Exclude square shadow maps / cubemap faces */
+      c->cur_dsv_slot = -1;
+      return;
+   }
+   for (uint32_t i = 0; i < c->dsv_vp_cnt; i++) {
+      if (c->dsv_vps[i].w == vw && c->dsv_vps[i].h == vh) {
+         c->cur_dsv_slot = (int8_t)i;
+         return;
+      }
+   }
+   if (c->dsv_vp_cnt < PX_DSV_VP_SLOTS) {
+      uint32_t idx = c->dsv_vp_cnt++;
+      c->dsv_vps[idx].w = vw;
+      c->dsv_vps[idx].h = vh;
+      c->dsv_vps[idx].draws = 0;
+      c->cur_dsv_slot = (int8_t)idx;
+      return;
+   }
+   uint32_t min_i = 0, min_d = c->dsv_vps[0].draws;
+   for (uint32_t i = 1; i < PX_DSV_VP_SLOTS; i++) {
+      if (c->dsv_vps[i].draws < min_d) { min_d = c->dsv_vps[i].draws; min_i = i; }
+   }
+   if (min_d == 0) {
+      c->dsv_vps[min_i].w = vw;
+      c->dsv_vps[min_i].h = vh;
+      c->cur_dsv_slot = (int8_t)min_i;
+   } else {
+      c->cur_dsv_slot = -1;
+   }
 }
 
 static void cl_flush_tape_raw(struct px_cmd_list *cl) {
@@ -366,6 +413,7 @@ static void STDMETHODCALLTYPE cl_ClearState(ID3D12GraphicsCommandList10 *This, I
 }
 static void STDMETHODCALLTYPE cl_DrawInstanced(ID3D12GraphicsCommandList10 *This, UINT vc, UINT ic, UINT sv, UINT si) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   if (c->cur_dsv_slot >= 0) c->dsv_vps[(unsigned)c->cur_dsv_slot].draws++;
    cl_prepare_gfx_stage(c);
    if (c->pend_flags != 0) {
       struct d3d12_w_gfx_pack_draw_inst di = { vc, ic, sv, si };
@@ -379,6 +427,7 @@ static bool cl_tape_ensure_extra(struct px_cmd_list *c, uint32_t extra);
 
 static void STDMETHODCALLTYPE cl_DrawIndexedInstanced(ID3D12GraphicsCommandList10 *This, UINT ic, UINT instc, UINT si, INT bv, UINT sinst) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   if (c->cur_dsv_slot >= 0) c->dsv_vps[(unsigned)c->cur_dsv_slot].draws++;
    cl_prepare_gfx_stage(c);
    if (c->pend_flags != 0) {
       struct d3d12_w_gfx_pack_draw_idx dx = { ic, instc, si, bv, sinst, 0 };
@@ -510,6 +559,9 @@ static void STDMETHODCALLTYPE cl_IASetPrimitiveTopology(ID3D12GraphicsCommandLis
 static void STDMETHODCALLTYPE cl_RSSetViewports(ID3D12GraphicsCommandList10 *This, UINT n, const D3D12_VIEWPORT *vps) {
    if (n == 0 || !vps) return;
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   c->cur_vp0 = vps[0];
+   c->cur_vp0_valid = true;
+   cl_update_dsv_vp_slot(c);
    if (n == 1U) {
       if (c->cur_vp1_valid && memcmp(&c->cur_vp1, vps, sizeof(D3D12_VIEWPORT)) == 0) return;
       c->cur_vp1 = vps[0];
@@ -636,6 +688,7 @@ static void STDMETHODCALLTYPE cl_SetDescriptorHeaps(ID3D12GraphicsCommandList10 
 }
 static void STDMETHODCALLTYPE cl_SetComputeRootSignature(ID3D12GraphicsCommandList10 *This, ID3D12RootSignature *rs) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   c->in_gfx_pipe = false;
    uint64_t rs_h = get_rs_remote(rs);
    if (rs_h != 0ULL && c->cur_comp_rs == rs_h) return;
    c->cur_comp_rs = rs_h;
@@ -651,6 +704,7 @@ static void STDMETHODCALLTYPE cl_SetComputeRootSignature(ID3D12GraphicsCommandLi
 }
 static void STDMETHODCALLTYPE cl_SetGraphicsRootSignature(ID3D12GraphicsCommandList10 *This, ID3D12RootSignature *rs) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   c->in_gfx_pipe = true;
    uint64_t rs_h = get_rs_remote(rs);
    if (rs_h != 0ULL && c->cur_gfx_rs == rs_h) return;
    c->cur_gfx_rs = rs_h;
@@ -850,6 +904,8 @@ static void STDMETHODCALLTYPE cl_SOSetTargets(ID3D12GraphicsCommandList10 *This,
 }
 static void STDMETHODCALLTYPE cl_OMSetRenderTargets(ID3D12GraphicsCommandList10 *This, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE *rtvs, BOOL single, const D3D12_CPU_DESCRIPTOR_HANDLE *dsv) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   c->cur_has_dsv = (dsv != NULL && dsv->ptr != 0ULL);
+   cl_update_dsv_vp_slot(c);
    struct d3d12_w_cl_om_rts *a = cl_tape_alloc(c, D3D12_OP_CL_OM_SET_RTS, sizeof(*a));
    if (!a) return;
    memset(a, 0, sizeof(*a));
@@ -961,6 +1017,8 @@ static void STDMETHODCALLTYPE cl_BeginEvent(ID3D12GraphicsCommandList10 *T, UINT
 static void STDMETHODCALLTYPE cl_EndEvent(ID3D12GraphicsCommandList10 *T) { (void)T; }
 static void STDMETHODCALLTYPE cl_ExecuteIndirect(ID3D12GraphicsCommandList10 *This, ID3D12CommandSignature *cs, UINT maxc, ID3D12Resource *arg, UINT64 aoff, ID3D12Resource *cnt, UINT64 coff) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   if (c->in_gfx_pipe && c->cur_dsv_slot >= 0)
+      c->dsv_vps[(unsigned)c->cur_dsv_slot].draws += (maxc > 64U ? 64U : (maxc ? maxc : 1U));
    uint64_t cs_h = cs ? ((struct px_simple_obj *)cs)->remote : 0ULL;
    uint64_t arg_h = get_res_remote(arg);
    uint64_t cnt_h = get_res_remote(cnt);
@@ -1094,6 +1152,8 @@ static void STDMETHODCALLTYPE cl_SetProtectedSession(ID3D12GraphicsCommandList10
 /* ID3D12GraphicsCommandList4 */
 static void STDMETHODCALLTYPE cl_BeginRenderPass(ID3D12GraphicsCommandList10 *This, UINT nrt, const D3D12_RENDER_PASS_RENDER_TARGET_DESC *rts, const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *ds, D3D12_RENDER_PASS_FLAGS fl) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   c->cur_has_dsv = (ds != NULL && ds->cpuDescriptor.ptr != 0ULL);
+   cl_update_dsv_vp_slot(c);
    struct d3d12_wbuf wb; wbuf_init(&wb, 512);
    ser_pack_begin_rpass(&wb, c->remote, nrt, rts, ds, fl, get_res_remote);
    cl_emit_buf(c, D3D12_OP_CL_BEGIN_RPASS, wb.data, (uint32_t)wb.len);
@@ -1106,6 +1166,8 @@ static void STDMETHODCALLTYPE cl_BeginRenderPass(ID3D12GraphicsCommandList10 *Th
 }
 static void STDMETHODCALLTYPE cl_EndRenderPass(ID3D12GraphicsCommandList10 *This) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   c->cur_has_dsv = false;
+   c->cur_dsv_slot = -1;
    uint64_t *p = cl_tape_alloc(c, D3D12_OP_CL_END_RPASS, 8U);
    if (p) *p = c->remote;
 }
@@ -1165,6 +1227,7 @@ static void STDMETHODCALLTYPE cl_RSSetShadingRateImage(ID3D12GraphicsCommandList
 }
 static void STDMETHODCALLTYPE cl_DispatchMesh(ID3D12GraphicsCommandList10 *This, UINT x, UINT y, UINT z) {
    struct px_cmd_list *c = (struct px_cmd_list *)This;
+   if (c->cur_dsv_slot >= 0) c->dsv_vps[(unsigned)c->cur_dsv_slot].draws++;
    struct d3d12_w_cl_dispatch_mesh *a = cl_tape_alloc(c, D3D12_OP_CL_DISPATCH_MESH, sizeof(*a));
    if (a) { a->cl = c->remote; a->x = x; a->y = y; a->z = z; a->_pad = 0; }
 }
@@ -3367,18 +3430,31 @@ static volatile LONG64 g_fg_oob_pres = 0;
 static volatile LONG64 g_fg_sleep_us = 0;
 static volatile LONG64 g_fg_last_log_us = 0;
 
-static void ll_fill_present_diag(struct px_device *d, struct d3d12_uop_metal_present_args *pa) {
+static void ll_fill_present_diag(struct px_device *d, uint32_t sc_w, uint32_t sc_h,
+                                 struct d3d12_uop_metal_present_args *pa) {
    typedef void (WINAPI *pfn_ngx_state_t)(unsigned int *, unsigned int *, unsigned int *, unsigned int *);
    static int s_helper_checked = 0;
    static int s_is_helper = 0;
    static uint32_t s_poll_div = 0;
    static int s_has_dlssg_mod = 0;
+   static int s_has_fsr_fg_mod = 0;
    static pfn_ngx_state_t s_ngx_get_state = NULL;
    static unsigned int s_prev_sr_seq = 0;
    static unsigned int s_prev_fg_seq = 0;
    static uint32_t s_sr_hold = 0;
    static uint32_t s_fg_hold = 0;
    static uint32_t s_fg_supp = 0;
+   static uint32_t s_ngx_in_w = 0;
+   static uint32_t s_ngx_in_h = 0;
+   static uint32_t s_vp_latched_w = 0;
+   static uint32_t s_vp_latched_h = 0;
+   static uint32_t s_vp_hold = 0;
+   static uint64_t s_prev_sim = 0;
+   static uint64_t s_prev_oob = 0;
+   static uint32_t s_sim_hold = 0;
+   static uint32_t s_oob_hold = 0;
+   static uint32_t s_fsr_fg_hold = 0;
+   static uint64_t s_base_seq = 0;
 
    if (!s_helper_checked) {
       s_helper_checked = 1;
@@ -3400,35 +3476,147 @@ static void ll_fill_present_diag(struct px_device *d, struct d3d12_uop_metal_pre
       }
    }
 
+   uint64_t sim = (uint64_t)InterlockedCompareExchange64(&g_fg_sim_starts, 0, 0);
    uint64_t oob = (uint64_t)InterlockedCompareExchange64(&g_fg_oob_pres, 0, 0);
+   uint64_t d_sim = sim - s_prev_sim;
+   uint64_t d_oob = oob - s_prev_oob;
+   s_prev_sim = sim;
+   s_prev_oob = oob;
+   if (d_sim > 0) s_sim_hold = 16U;
+   else if (s_sim_hold > 0) s_sim_hold--;
+   if (d_oob > 0) s_oob_hold = 30U;
+   else if (s_oob_hold > 0) s_oob_hold--;
+
    if ((s_poll_div++ & 15U) == 0U) {
       if (!s_has_dlssg_mod &&
           (GetModuleHandleW(L"nvngx_dlssg.dll") != NULL || GetModuleHandleW(L"sl.dlss_g.dll") != NULL)) {
          s_has_dlssg_mod = 1;
+      }
+      if (!s_has_fsr_fg_mod &&
+          (GetModuleHandleW(L"amd_fidelityfx_framegeneration_dx12.dll") != NULL ||
+           GetModuleHandleW(L"ffx_frameinterpolation_x64.dll") != NULL ||
+           GetModuleHandleW(L"ffx_fsr3_x64.dll") != NULL ||
+           GetModuleHandleW(L"sl.fsr_fg.dll") != NULL ||
+           GetModuleHandleW(L"libxefg.dll") != NULL)) {
+         s_has_fsr_fg_mod = 1;
       }
       if (!s_ngx_get_state) {
          HMODULE m = GetModuleHandleW(L"_nvngx.dll");
          if (!m) m = GetModuleHandleW(L"nvngx.dll");
          if (m) s_ngx_get_state = (pfn_ngx_state_t)(void *)GetProcAddress(m, "NVGPU_NGX_GetState");
       }
-      unsigned int nflags = 0, sr_seq = 0, fg_seq = 0, dims[4] = {0, 0, 0, 0};
-      if (s_ngx_get_state) {
-         s_ngx_get_state(&nflags, &sr_seq, &fg_seq, dims);
-         if (sr_seq != s_prev_sr_seq) { s_prev_sr_seq = sr_seq; s_sr_hold = 30U; }
-         else if (s_sr_hold > 0) s_sr_hold = (s_sr_hold > 16U) ? (s_sr_hold - 16U) : 0U;
-         if (fg_seq != s_prev_fg_seq) { s_prev_fg_seq = fg_seq; s_fg_hold = 30U; }
-         else if (s_fg_hold > 0) s_fg_hold = (s_fg_hold > 16U) ? (s_fg_hold - 16U) : 0U;
+   }
+
+   unsigned int nflags = 0, sr_seq = 0, fg_seq = 0, dims[4] = {0, 0, 0, 0};
+   unsigned int d_sr = 0, d_fg = 0;
+   if (s_ngx_get_state) {
+      s_ngx_get_state(&nflags, &sr_seq, &fg_seq, dims);
+      d_sr = sr_seq - s_prev_sr_seq;
+      d_fg = fg_seq - s_prev_fg_seq;
+      s_prev_sr_seq = sr_seq;
+      s_prev_fg_seq = fg_seq;
+      if (d_sr != 0U && (nflags & 4U) != 0U) s_sr_hold = 30U;
+      else if ((nflags & 4U) == 0U) s_sr_hold = 0U;
+      else if (s_sr_hold > 0U) s_sr_hold--;
+
+      if (d_fg != 0U && (nflags & 2U) != 0U) s_fg_hold = 30U;
+      else if ((nflags & 2U) == 0U) s_fg_hold = 0U;
+      else if (s_fg_hold > 0U) s_fg_hold--;
+
+      if ((nflags & 4U) != 0U && dims[0] >= 160U && dims[1] >= 90U) {
+         s_ngx_in_w = dims[0];
+         s_ngx_in_h = dims[1];
+      } else if ((nflags & 4U) == 0U) {
+         s_ngx_in_w = 0U;
+         s_ngx_in_h = 0U;
       }
-      s_fg_supp = (s_has_dlssg_mod || (nflags & 1U) != 0U || oob > 0ULL) ? 1U : 0U;
+   }
+   s_fg_supp = (s_has_dlssg_mod || s_has_fsr_fg_mod || (nflags & 1U) != 0U || oob > 0ULL) ? 1U : 0U;
+
+   /* Harvest accumulated DSV-bound 3D scene viewports for non-DLSS upscalers (FSR/XeSS/TSR/TAAU) */
+   uint32_t frame_3d_draws = 0;
+   if (d && sc_w >= 320U && sc_h >= 180U) {
+      struct px_vp_cand snap[PX_DSV_VP_SLOTS];
+      AcquireSRWLockExclusive(&d->vp_lock);
+      memcpy(snap, d->frame_dsv_vps, sizeof(snap));
+      frame_3d_draws = d->frame_dsv_total_draws;
+      memset(d->frame_dsv_vps, 0, sizeof(d->frame_dsv_vps));
+      d->frame_dsv_total_draws = 0;
+      ReleaseSRWLockExclusive(&d->vp_lock);
+
+      uint32_t best_draws = 0, best_w = 0, best_h = 0;
+      for (uint32_t i = 0; i < PX_DSV_VP_SLOTS; i++) {
+         uint32_t vw = snap[i].w, vh = snap[i].h, dr = snap[i].draws;
+         if (dr < 8U || vw > sc_w || vh > sc_h || vw < 160U || vh < 90U) continue;
+         /* Match swapchain aspect ratio within ~10% */
+         int64_t lhs = (int64_t)vw * (int64_t)sc_h;
+         int64_t rhs = (int64_t)vh * (int64_t)sc_w;
+         int64_t diff = (lhs >= rhs) ? (lhs - rhs) : (rhs - lhs);
+         if (diff * 10LL > rhs) continue;
+         if (dr > best_draws) {
+            best_draws = dr;
+            best_w = vw;
+            best_h = vh;
+         }
+      }
+      if (best_draws >= 8U) {
+         s_vp_latched_w = best_w;
+         s_vp_latched_h = best_h;
+         s_vp_hold = 30U;
+      } else if (s_vp_hold > 0U) {
+         s_vp_hold--;
+      }
+   }
+
+   /* Detect non-DLSS guest frame generation (e.g. FSR 3 FG / XeFG):
+    * require >=3 interpolated (scene-less or sim_start-less) presents within a sliding
+    * window so single-frame menu/loading hiccups never trigger a false FG state. */
+   static uint32_t s_interp_score = 0;
+   bool is_interp_cand = (s_sim_hold > 0U && d_sim == 0ULL) ||
+                         (s_has_fsr_fg_mod && frame_3d_draws == 0U && s_vp_hold > 0U);
+   if (is_interp_cand) {
+      if (s_interp_score < 8U) s_interp_score += 2U;
+   } else if (s_interp_score > 0U) {
+      s_interp_score--;
+   }
+   if (s_interp_score >= 5U) {
+      s_fsr_fg_hold = 20U;
+   } else if (s_fsr_fg_hold > 0U) {
+      s_fsr_fg_hold--;
+   }
+
+   bool guest_fg_on = (s_fg_hold > 0U || s_oob_hold > 0U || s_fsr_fg_hold > 0U);
+   uint64_t d_base = 1ULL;
+   if (s_sim_hold > 0U) {
+      d_base = d_sim;
+   } else if (s_fg_hold > 0U || s_oob_hold > 0U) {
+      if (d_oob > 0ULL) d_base = 0ULL;
+      else if (s_sr_hold > 0U) d_base = (uint64_t)d_sr;
+      else d_base = 1ULL;
+   } else if (s_has_fsr_fg_mod && s_fsr_fg_hold > 0U) {
+      d_base = (frame_3d_draws >= 8U) ? 1ULL : 0ULL;
+   }
+   s_base_seq += d_base;
+
+   uint32_t rw = sc_w, rh = sc_h;
+   if (s_sr_hold > 0U && s_ngx_in_w > 0U && s_ngx_in_h > 0U) {
+      rw = s_ngx_in_w;
+      rh = s_ngx_in_h;
+   } else if (s_vp_hold > 0U && s_vp_latched_w > 0U && s_vp_latched_h > 0U &&
+              s_vp_latched_w <= sc_w && s_vp_latched_h <= sc_h) {
+      rw = s_vp_latched_w;
+      rh = s_vp_latched_h;
    }
 
    uint32_t wflags = 0U;
-   if (s_fg_hold > 0U) wflags |= (1U << 0);  /* NVK_WSI_FLAG_GUEST_FG_ACTIVE */
+   if (guest_fg_on)    wflags |= (1U << 0);  /* NVK_WSI_FLAG_GUEST_FG_ACTIVE */
    if (s_fg_supp)      wflags |= (1U << 1);  /* NVK_WSI_FLAG_GUEST_FG_SUPPORTED */
    if (s_sr_hold > 0U) wflags |= (1U << 2);  /* NVK_WSI_FLAG_DLSS_SR_ACTIVE */
    if (s_is_helper)    wflags |= (1U << 3);  /* NVK_WSI_FLAG_HELPER_APP */
+   if (s_fg_hold == 0U && s_oob_hold == 0U && s_fsr_fg_hold > 0U)
+      wflags |= (1U << 4);                   /* NVK_WSI_FLAG_OTHER_FG_ACTIVE (FSR3/XeFG) */
 
-   pa->fg_sim_starts = (uint64_t)InterlockedCompareExchange64(&g_fg_sim_starts, 0, 0);
+   pa->fg_sim_starts = sim;
    pa->fg_pres_starts = (uint64_t)InterlockedCompareExchange64(&g_fg_pres_starts, 0, 0);
    pa->fg_oob_pres = oob;
    pa->fg_sleep_us = (uint64_t)InterlockedCompareExchange64(&g_fg_sleep_us, 0, 0);
@@ -3436,6 +3624,9 @@ static void ll_fill_present_diag(struct px_device *d, struct d3d12_uop_metal_pre
    pa->fg_ll_mode = d ? (uint32_t)d->ll_mode : 0U;
    pa->wsi_flags = wflags;
    pa->_wsi_pad = 0U;
+   pa->render_w = rw;
+   pa->render_h = rh;
+   pa->base_frame_seq = s_base_seq;
 }
 
 static void ll_on_present_complete(struct px_device *d, uint64_t present_seq) {

@@ -174,7 +174,14 @@ struct nvk_thunk_metal_ctx {
    /* Stored HUD source for lazy enablement */
    volatile void             *hud_shm;
    char                       api_name[24];
-   char                       last_hud_tags[40];
+   char                       last_hud_tags[48];
+   uint32_t                   last_hud_rw;
+   uint32_t                   last_hud_rh;
+   uint32_t                   last_hud_ow;
+   uint32_t                   last_hud_oh;
+   bool                       last_hud_fg;
+   bool                       have_guest_base_seq;
+   uint64_t                   last_guest_base_seq;
    /* FPS logging */
    bool                       fps_log_enabled;
    uint64_t                   fps_win_start_ns;
@@ -1129,12 +1136,14 @@ static void thunk_metal_mac_fg_out_cb(void *user_ctx,
    os_unfair_lock_unlock(&ctx->out_lock);
 }
 
-void nvk_thunk_metal_blit_and_present_flags(struct nvk_thunk_metal_ctx *ctx,
-                                            void *cpu_ptr, void *cached_mtl_buf,
-                                            uint32_t width, uint32_t height,
-                                            uint32_t row_pitch,
-                                            uint32_t packed_mode, bool is_srgb,
-                                            uint32_t wsi_flags) {
+void nvk_thunk_metal_blit_and_present_telemetry(struct nvk_thunk_metal_ctx *ctx,
+                                                void *cpu_ptr, void *cached_mtl_buf,
+                                                uint32_t width, uint32_t height,
+                                                uint32_t row_pitch,
+                                                uint32_t packed_mode, bool is_srgb,
+                                                uint32_t wsi_flags,
+                                                uint32_t render_w, uint32_t render_h,
+                                                uint64_t guest_base_seq) {
    if (!ctx || !ctx->layer || !ctx->queue || !cpu_ptr)
       return;
    bool want_dump = (access("/tmp/nvgpu_dump_frame", F_OK) == 0);
@@ -1159,11 +1168,28 @@ void nvk_thunk_metal_blit_and_present_flags(struct nvk_thunk_metal_ctx *ctx,
    }
 
    bool guest_fg_active = (wsi_flags & NVK_WSI_FLAG_GUEST_FG_ACTIVE) != 0;
+   bool other_fg_active = (wsi_flags & NVK_WSI_FLAG_OTHER_FG_ACTIVE) != 0;
    bool guest_fg_supported = (wsi_flags & NVK_WSI_FLAG_GUEST_FG_SUPPORTED) != 0 || guest_fg_active;
    bool dlss_sr_active = (wsi_flags & NVK_WSI_FLAG_DLSS_SR_ACTIVE) != 0;
    bool is_helper = (wsi_flags & NVK_WSI_FLAG_HELPER_APP) != 0 || width < 640U || height < 360U;
    if (is_helper)
       want_dump = false;
+
+   uint32_t base_delta = 1U;
+   if (guest_base_seq != 0ULL) {
+      if (!ctx->have_guest_base_seq) {
+         ctx->have_guest_base_seq = true;
+         ctx->last_guest_base_seq = guest_base_seq;
+         base_delta = 1U;
+      } else {
+         uint64_t d = (guest_base_seq >= ctx->last_guest_base_seq)
+            ? (guest_base_seq - ctx->last_guest_base_seq) : 1ULL;
+         ctx->last_guest_base_seq = guest_base_seq;
+         base_delta = (uint32_t)(d > 8ULL ? 8ULL : d);
+      }
+   } else {
+      ctx->have_guest_base_seq = false;
+   }
 
    if (ctx->cas_auto)
       ctx->mfx_cas_strength = dlss_sr_active ? 0.25f : 0.45f;
@@ -1204,13 +1230,24 @@ void nvk_thunk_metal_blit_and_present_flags(struct nvk_thunk_metal_ctx *ctx,
       }
 
       if (ctx->hud && ctx->hud_enabled) {
-         char tags[40] = "";
-         if (guest_fg_active) {
-            strlcat(tags, "DLSS-FG", sizeof(tags));
-         } else if (fg_dst != nil) {
-            strlcat(tags, "MAC-FG", sizeof(tags));
-         } else if (dlss_sr_active) {
+         uint32_t eff_rw = (render_w > 0U) ? render_w : width;
+         uint32_t eff_rh = (render_h > 0U) ? render_h : height;
+         uint32_t eff_ow = (mfx_active && mfx_out_w > 0U) ? mfx_out_w : width;
+         uint32_t eff_oh = (mfx_active && mfx_out_h > 0U) ? mfx_out_h : height;
+         bool any_fg = guest_fg_active || other_fg_active || (fg_dst != nil);
+
+         char tags[48] = "";
+         if (dlss_sr_active) {
             strlcat(tags, "DLSS", sizeof(tags));
+         } else if (eff_rw < width || eff_rh < height) {
+            strlcat(tags, "UPSCALE", sizeof(tags));
+         }
+         if (guest_fg_active) {
+            if (tags[0]) strlcat(tags, " \xC2\xB7 ", sizeof(tags));
+            strlcat(tags, other_fg_active ? "FG" : "DLSS-FG", sizeof(tags));
+         } else if (fg_dst != nil) {
+            if (tags[0]) strlcat(tags, " \xC2\xB7 ", sizeof(tags));
+            strlcat(tags, "MAC-FG", sizeof(tags));
          }
          if (mfx_active) {
             if (tags[0]) strlcat(tags, " \xC2\xB7 ", sizeof(tags));
@@ -1219,6 +1256,16 @@ void nvk_thunk_metal_blit_and_present_flags(struct nvk_thunk_metal_ctx *ctx,
          if (strcmp(tags, ctx->last_hud_tags) != 0) {
             strlcpy(ctx->last_hud_tags, tags, sizeof(ctx->last_hud_tags));
             nvk_thunk_hud_set_tags(ctx->hud, tags);
+         }
+         if (eff_rw != ctx->last_hud_rw || eff_rh != ctx->last_hud_rh ||
+             eff_ow != ctx->last_hud_ow || eff_oh != ctx->last_hud_oh ||
+             any_fg != ctx->last_hud_fg) {
+            ctx->last_hud_rw = eff_rw;
+            ctx->last_hud_rh = eff_rh;
+            ctx->last_hud_ow = eff_ow;
+            ctx->last_hud_oh = eff_oh;
+            ctx->last_hud_fg = any_fg;
+            nvk_thunk_hud_set_render_info(ctx->hud, eff_rw, eff_rh, eff_ow, eff_oh, any_fg);
          }
       }
 
@@ -1314,6 +1361,11 @@ void nvk_thunk_metal_blit_and_present_flags(struct nvk_thunk_metal_ctx *ctx,
       if (!hud_drawn && ctx->hud)
          nvk_thunk_hud_encode_standalone(ctx->hud, (void *)cb, (void *)draw_tex);
 
+      /* Record pre-framegen native rendered frame count (before Mac-FG 2x split,
+       * and using guest_base_seq delta when guest FG is active). */
+      if (ctx->hud && !is_helper)
+         nvk_thunk_hud_record_base_frame(ctx->hud, base_delta);
+
       /* Record 1:1 with each presented CAMetalDrawable. When fg_dst or mfx_active
        * runs, thunk_metal_mac_fg_out_cb records each output present (cb0 and cb1). */
       if (ctx->hud && !fg_dst && !(mfx_active && ctx->mfx_scaler))
@@ -1369,6 +1421,18 @@ void nvk_thunk_metal_blit_and_present_flags(struct nvk_thunk_metal_ctx *ctx,
          ctx->fps_frames = 0;
       }
    }
+}
+
+void nvk_thunk_metal_blit_and_present_flags(struct nvk_thunk_metal_ctx *ctx,
+                                            void *cpu_ptr, void *cached_mtl_buf,
+                                            uint32_t width, uint32_t height,
+                                            uint32_t row_pitch,
+                                            uint32_t packed_mode, bool is_srgb,
+                                            uint32_t wsi_flags) {
+   nvk_thunk_metal_blit_and_present_telemetry(ctx, cpu_ptr, cached_mtl_buf,
+                                              width, height, row_pitch,
+                                              packed_mode, is_srgb, wsi_flags,
+                                              width, height, 0ULL);
 }
 
 void nvk_thunk_metal_blit_and_present_mode(struct nvk_thunk_metal_ctx *ctx,

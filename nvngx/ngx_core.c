@@ -240,8 +240,14 @@ static void unregister_handle(NVSDK_NGX_Handle *h)
         if (slot->snippet && slot->snippet->feature == NVSDK_NGX_Feature_FrameGeneration)
             InterlockedDecrement(&g_ngx_fg_handles);
         else if (slot->snippet && (slot->snippet->feature == NVSDK_NGX_Feature_SuperSampling ||
-                                   slot->snippet->feature == NVSDK_NGX_Feature_RayReconstruction))
-            InterlockedDecrement(&g_ngx_sr_handles);
+                                   slot->snippet->feature == NVSDK_NGX_Feature_RayReconstruction)) {
+            if (InterlockedDecrement(&g_ngx_sr_handles) <= 0) {
+                InterlockedExchange(&g_ngx_sr_in_w, 0);
+                InterlockedExchange(&g_ngx_sr_in_h, 0);
+                InterlockedExchange(&g_ngx_sr_out_w, 0);
+                InterlockedExchange(&g_ngx_sr_out_h, 0);
+            }
+        }
         slot->handle = NULL;
         slot->snippet = NULL;
         slot->api = 0;
@@ -254,14 +260,31 @@ static void capture_sr_dims(NVSDK_NGX_Feature feat, const NVSDK_NGX_Parameter *p
                     feat != NVSDK_NGX_Feature_RayReconstruction))
         return;
     unsigned int iw = 0, ih = 0, ow = 0, oh = 0;
-    if (NVSDK_NGX_SUCCEED(params->lpVtbl->GetUI(params, "Width", &iw)))
+    if (NVSDK_NGX_SUCCEED(params->lpVtbl->GetUI(params, "Width", &iw)) && iw > 0)
         InterlockedExchange(&g_ngx_sr_in_w, (LONG)iw);
-    if (NVSDK_NGX_SUCCEED(params->lpVtbl->GetUI(params, "Height", &ih)))
+    if (NVSDK_NGX_SUCCEED(params->lpVtbl->GetUI(params, "Height", &ih)) && ih > 0)
         InterlockedExchange(&g_ngx_sr_in_h, (LONG)ih);
-    if (NVSDK_NGX_SUCCEED(params->lpVtbl->GetUI(params, "OutWidth", &ow)))
+    if (NVSDK_NGX_SUCCEED(params->lpVtbl->GetUI(params, "OutWidth", &ow)) && ow > 0)
         InterlockedExchange(&g_ngx_sr_out_w, (LONG)ow);
-    if (NVSDK_NGX_SUCCEED(params->lpVtbl->GetUI(params, "OutHeight", &oh)))
+    if (NVSDK_NGX_SUCCEED(params->lpVtbl->GetUI(params, "OutHeight", &oh)) && oh > 0)
         InterlockedExchange(&g_ngx_sr_out_h, (LONG)oh);
+}
+
+static void capture_eval_sr_dims(NVSDK_NGX_Feature feat, const NVSDK_NGX_Parameter *params)
+{
+    if (!params || (feat != NVSDK_NGX_Feature_SuperSampling &&
+                    feat != NVSDK_NGX_Feature_RayReconstruction))
+        return;
+    unsigned int sw = 0, sh = 0;
+    if (NVSDK_NGX_SUCCEED(params->lpVtbl->GetUI(params, "DLSS.Render.Subrect.Dimensions.Width", &sw)) && sw > 0)
+        InterlockedExchange(&g_ngx_sr_in_w, (LONG)sw);
+    else if (NVSDK_NGX_SUCCEED(params->lpVtbl->GetUI(params, "DLSSD.Render.Subrect.Dimensions.Width", &sw)) && sw > 0)
+        InterlockedExchange(&g_ngx_sr_in_w, (LONG)sw);
+
+    if (NVSDK_NGX_SUCCEED(params->lpVtbl->GetUI(params, "DLSS.Render.Subrect.Dimensions.Height", &sh)) && sh > 0)
+        InterlockedExchange(&g_ngx_sr_in_h, (LONG)sh);
+    else if (NVSDK_NGX_SUCCEED(params->lpVtbl->GetUI(params, "DLSSD.Render.Subrect.Dimensions.Height", &sh)) && sh > 0)
+        InterlockedExchange(&g_ngx_sr_in_h, (LONG)sh);
 }
 
 static void clear_api_handles(int api)
@@ -271,8 +294,14 @@ static void clear_api_handles(int api)
             if (g_handles[i].snippet && g_handles[i].snippet->feature == NVSDK_NGX_Feature_FrameGeneration)
                 InterlockedDecrement(&g_ngx_fg_handles);
             else if (g_handles[i].snippet && (g_handles[i].snippet->feature == NVSDK_NGX_Feature_SuperSampling ||
-                                              g_handles[i].snippet->feature == NVSDK_NGX_Feature_RayReconstruction))
-                InterlockedDecrement(&g_ngx_sr_handles);
+                                              g_handles[i].snippet->feature == NVSDK_NGX_Feature_RayReconstruction)) {
+                if (InterlockedDecrement(&g_ngx_sr_handles) <= 0) {
+                    InterlockedExchange(&g_ngx_sr_in_w, 0);
+                    InterlockedExchange(&g_ngx_sr_in_h, 0);
+                    InterlockedExchange(&g_ngx_sr_out_w, 0);
+                    InterlockedExchange(&g_ngx_sr_out_h, 0);
+                }
+            }
             g_handles[i].handle = NULL;
             g_handles[i].snippet = NULL;
             g_handles[i].api = 0;
@@ -759,6 +788,7 @@ NVSDK_API NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_EvaluateFeature(
         (pfn_snippet_d3d12_eval_t)GetProcAddress(sn->mod, "NVSDK_NGX_D3D12_EvaluateFeature");
     LeaveCriticalSection(&g_state_lock);
     if (!fn) return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+    capture_eval_sr_dims(feat, InParameters);
     note_eval_telemetry(sn);
     NVSDK_NGX_Result r = fn(InCmdList, InFeatureHandle, InParameters, InCallback);
     log_eval_result("D3D12", g_eval_log_d3d12, feat, r);
@@ -959,6 +989,7 @@ NVSDK_API NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D11_EvaluateFeature(
         (pfn_snippet_d3d11_eval_t)GetProcAddress(sn->mod, "NVSDK_NGX_D3D11_EvaluateFeature");
     LeaveCriticalSection(&g_state_lock);
     if (!fn) return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+    capture_eval_sr_dims(feat, InParameters);
     note_eval_telemetry(sn);
     NVSDK_NGX_Result r = fn(InDevCtx, InFeatureHandle, InParameters, InCallback);
     log_eval_result("D3D11", g_eval_log_d3d11, feat, r);
@@ -1268,6 +1299,7 @@ NVSDK_API NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_VULKAN_EvaluateFeature(
         (pfn_snippet_vk_eval_t)GetProcAddress(sn->mod, "NVSDK_NGX_VULKAN_EvaluateFeature");
     LeaveCriticalSection(&g_state_lock);
     if (!fn) return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+    capture_eval_sr_dims(feat, InParameters);
     note_eval_telemetry(sn);
     NVSDK_NGX_Result r = fn(InCmdBuffer, InFeatureHandle, InParameters, InCallback);
     log_eval_result("VULKAN", g_eval_log_vk, feat, r);

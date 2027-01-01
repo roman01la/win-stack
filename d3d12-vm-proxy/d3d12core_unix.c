@@ -883,8 +883,9 @@ static NTSTATUS uop_metal_present(void *raw) {
    __atomic_store_n(&g_prof_fg_min_us, a->fg_min_us, __ATOMIC_RELAXED);
    __atomic_store_n(&g_prof_fg_mode, a->fg_ll_mode, __ATOMIC_RELAXED);
    if (!ctx || !cpu) { a->status = 0; return STATUS_SUCCESS; }
-   nvk_thunk_metal_blit_and_present_flags(ctx, cpu, NULL, a->width, a->height, a->row_pitch,
-                                          a->packed_422, a->is_srgb != 0, wsi_flags);
+   nvk_thunk_metal_blit_and_present_telemetry(ctx, cpu, NULL, a->width, a->height, a->row_pitch,
+                                              a->packed_422, a->is_srgb != 0, wsi_flags,
+                                              a->render_w, a->render_h, a->base_frame_seq);
    maybe_log_host_prof(now_ns());
    a->status = 0;
    return STATUS_SUCCESS;

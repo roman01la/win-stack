@@ -322,7 +322,7 @@ struct d3d12_uop_metal_present_args {
    uint32_t is_srgb;
    int32_t  status;
    uint32_t packed_422;
-   /* Optional FG/Reflex counters piggybacked from PE for host logging */
+   /* Optional FG/Reflex counters piggybacked from PE for host logging & HUD */
    uint64_t fg_sim_starts;
    uint64_t fg_pres_starts;
    uint64_t fg_oob_pres;
@@ -331,6 +331,9 @@ struct d3d12_uop_metal_present_args {
    uint32_t fg_ll_mode;
    uint32_t wsi_flags;
    uint32_t _wsi_pad;
+   uint32_t render_w;
+   uint32_t render_h;
+   uint64_t base_frame_seq;
 };
 
 struct d3d12_uop_get_layer_args {
