@@ -189,3 +189,20 @@ EXPORTS
     cuMemHostGetFlags
     cuStreamQuery
     cuEventQuery
+    cuDeviceGetLuid
+    cuDeviceGetProperties
+    cuCtxGetId
+    cuStreamAddCallback
+    cuLaunchCooperativeKernel
+    cuModuleGetTexRef
+    cuImportExternalMemory
+    cuDestroyExternalMemory
+    cuExternalMemoryGetMappedBuffer
+    cuExternalMemoryGetMappedMipmappedArray
+    cuGLCtxCreate_v2
+    cuGraphicsGLRegisterImage
+    cuGraphicsResourceSetMapFlags_v2
+    cuGraphicsSubResourceGetMappedArray
+    cuGraphicsUnmapResources
+    cuGraphicsUnregisterResource
+    cuGetExportTable

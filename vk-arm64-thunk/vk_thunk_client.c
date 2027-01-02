@@ -4254,7 +4254,59 @@ static void thunk_augment_mem_props(struct thunk_physdev *pd,
                                     VkPhysicalDeviceMemoryProperties *mp,
                                     VkPhysicalDeviceMemoryBudgetPropertiesEXT *mb) {
    if (!pd || !mp) return;
+   /* All HOST_VISIBLE allocations in nvidia-vkd are backed by the 1280 MiB 1:1 DART CMA pool.
+    * On ReBAR GPUs (4 GiB BAR1), the guest ICD exposes DEVICE_LOCAL | HOST_VISIBLE on a multi-GiB
+    * DEVICE_LOCAL heap, causing VMA / Blender EEVEE / games to place multi-GiB vertex & storage
+    * buffers in HOST_VISIBLE CMA instead of 12 GiB pure DEVICE_LOCAL VRAM.
+    * Route DEVICE_LOCAL | HOST_VISIBLE types to a dedicated 256 MiB BAR1 heap and cap non-DEVICE_LOCAL
+    * HOST_VISIBLE heaps to 896 MiB (256 + 896 = 1152 MiB <= 1280 MiB CMA). */
+   const VkDeviceSize bar1_cap = 256ULL * 1024ULL * 1024ULL;
+   const VkDeviceSize sys_hv_cap = 896ULL * 1024ULL * 1024ULL;
    const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+
+   uint32_t pure_dl_heap_mask = 0;
+   uint32_t dl_hv_heap_mask = 0;
+   for (uint32_t i = 0; i < mp->memoryTypeCount; i++) {
+      VkMemoryPropertyFlags fl = mp->memoryTypes[i].propertyFlags;
+      uint32_t hi = mp->memoryTypes[i].heapIndex;
+      if (hi >= VK_MAX_MEMORY_HEAPS) continue;
+      if ((fl & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !(fl & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+         pure_dl_heap_mask |= (1U << hi);
+      else if ((fl & want) == want)
+         dl_hv_heap_mask |= (1U << hi);
+   }
+
+   for (uint32_t h = 0; h < mp->memoryHeapCount; h++) {
+      if (!(mp->memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) {
+         if (mp->memoryHeaps[h].size > sys_hv_cap)
+            mp->memoryHeaps[h].size = sys_hv_cap;
+         if (mb && mb->heapBudget[h] > sys_hv_cap)
+            mb->heapBudget[h] = sys_hv_cap;
+      } else if ((dl_hv_heap_mask & (1U << h)) && !(pure_dl_heap_mask & (1U << h))) {
+         if (mp->memoryHeaps[h].size > bar1_cap)
+            mp->memoryHeaps[h].size = bar1_cap;
+         if (mb && mb->heapBudget[h] > bar1_cap)
+            mb->heapBudget[h] = bar1_cap;
+      }
+   }
+
+   /* If DEVICE_LOCAL | HOST_VISIBLE shared the main 12 GiB pure DEVICE_LOCAL heap, split it onto its own 256 MiB BAR1 heap. */
+   if ((dl_hv_heap_mask & pure_dl_heap_mask) && mp->memoryHeapCount < VK_MAX_MEMORY_HEAPS) {
+      uint32_t bar1_h = mp->memoryHeapCount++;
+      mp->memoryHeaps[bar1_h].size = bar1_cap;
+      mp->memoryHeaps[bar1_h].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+      if (mb) {
+         mb->heapBudget[bar1_h] = bar1_cap;
+         mb->heapUsage[bar1_h] = 0ULL;
+      }
+      for (uint32_t i = 0; i < mp->memoryTypeCount; i++) {
+         VkMemoryPropertyFlags fl = mp->memoryTypes[i].propertyFlags;
+         uint32_t hi = mp->memoryTypes[i].heapIndex;
+         if ((fl & want) == want && (pure_dl_heap_mask & (1U << hi)))
+            mp->memoryTypes[i].heapIndex = bar1_h;
+      }
+   }
+
    for (uint32_t i = 0; i < mp->memoryTypeCount; i++) {
       if ((mp->memoryTypes[i].propertyFlags & want) == want) return;
    }

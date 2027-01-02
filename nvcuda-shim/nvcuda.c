@@ -503,6 +503,61 @@ CUresult WINAPI cuDeviceGetUuid_v2(unsigned char uuid[16], CUdevice dev) {
     return cuDeviceGetUuid(uuid, dev);
 }
 
+CUresult WINAPI cuDeviceGetLuid(char *luid, unsigned int *deviceNodeMask, CUdevice dev) {
+    if (!luid || !deviceNodeMask) return CUDA_ERROR_INVALID_VALUE;
+    if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+    EnterCriticalSection(&g_lock);
+    CUresult st = ensure_inited_locked();
+    if (st == CUDA_SUCCESS) {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; i++) {
+            ((unsigned char *)&v)[i] = (unsigned char)(g_info.uuid[i] ^ g_info.uuid[i + 8]);
+        }
+        if (v == 0) v = 0x507010DE00000001ULL;
+        memcpy(luid, &v, 8);
+        *deviceNodeMask = 1u;
+    }
+    LeaveCriticalSection(&g_lock);
+    return st;
+}
+
+typedef struct {
+    int maxThreadsPerBlock;
+    int maxThreadsDim[3];
+    int maxGridSize[3];
+    int sharedMemPerBlock;
+    int totalConstantMemory;
+    int SIMDWidth;
+    int memPitch;
+    int regsPerBlock;
+    int clockRate;
+    int textureAlign;
+} nvgpu_cudevprop_t;
+
+CUresult WINAPI cuDeviceGetProperties(nvgpu_cudevprop_t *prop, CUdevice dev) {
+    if (!prop) return CUDA_ERROR_INVALID_VALUE;
+    if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+    EnterCriticalSection(&g_lock);
+    CUresult st = ensure_inited_locked();
+    LeaveCriticalSection(&g_lock);
+    if (st != CUDA_SUCCESS) return st;
+    prop->maxThreadsPerBlock = 1024;
+    prop->maxThreadsDim[0] = 1024;
+    prop->maxThreadsDim[1] = 1024;
+    prop->maxThreadsDim[2] = 64;
+    prop->maxGridSize[0] = 2147483647;
+    prop->maxGridSize[1] = 65535;
+    prop->maxGridSize[2] = 65535;
+    prop->sharedMemPerBlock = 49152;
+    prop->totalConstantMemory = 65536;
+    prop->SIMDWidth = 32;
+    prop->memPitch = 2147483647;
+    prop->regsPerBlock = 65536;
+    prop->clockRate = 2535000;
+    prop->textureAlign = 512;
+    return CUDA_SUCCESS;
+}
+
 CUresult WINAPI cuDeviceGetPCIBusId(char *pciBusId, int len, CUdevice dev) {
     if (!pciBusId || len <= 0) return CUDA_ERROR_INVALID_VALUE;
     if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
@@ -644,6 +699,16 @@ CUresult WINAPI cuCtxGetCurrent(CUcontext *pctx) {
     return CUDA_SUCCESS;
 }
 
+CUresult WINAPI cuCtxGetId(CUcontext ctx, unsigned long long *ctxId) {
+    if (!ctxId) return CUDA_ERROR_INVALID_VALUE;
+    EnterCriticalSection(&g_lock);
+    CUcontext c = ctx ? ctx : current();
+    CUresult st = c ? CUDA_SUCCESS : CUDA_ERROR_INVALID_CONTEXT;
+    if (st == CUDA_SUCCESS) *ctxId = (unsigned long long)(uintptr_t)c;
+    LeaveCriticalSection(&g_lock);
+    return st;
+}
+
 CUresult WINAPI cuCtxPushCurrent_v2(CUcontext ctx) {
     EnterCriticalSection(&g_lock);
     CUresult st = context_locked(CUDA_SELECT, &ctx);
@@ -657,9 +722,8 @@ CUresult WINAPI cuCtxPushCurrent(CUcontext ctx) {
 }
 
 CUresult WINAPI cuCtxPopCurrent_v2(CUcontext *pctx) {
-    if (!pctx) return CUDA_ERROR_INVALID_VALUE;
     if (!top()) return CUDA_ERROR_INVALID_CONTEXT;
-    *pctx = current();
+    if (pctx) *pctx = current();
     pop();
     return CUDA_SUCCESS;
 }
@@ -1825,9 +1889,12 @@ CUresult WINAPI cuModuleLoadData(CUmodule *module, const void *image) {
         if (hdr_sz < 16 || body_sz > limit - hdr_sz) return CUDA_ERROR_INVALID_IMAGE;
         sz = (size_t)hdr_sz + (size_t)body_sz;
     } else if (memcmp(p, "\x7f""ELF", 4) == 0) {
-        uint64_t e_shoff = 0;
-        uint16_t e_shentsize = 0, e_shnum16 = 0;
+        uint64_t e_phoff = 0, e_shoff = 0;
+        uint16_t e_phentsize = 0, e_phnum16 = 0, e_shentsize = 0, e_shnum16 = 0;
+        memcpy(&e_phoff, p + 32, 8);
         memcpy(&e_shoff, p + 40, 8);
+        memcpy(&e_phentsize, p + 54, 2);
+        memcpy(&e_phnum16, p + 56, 2);
         memcpy(&e_shentsize, p + 58, 2);
         memcpy(&e_shnum16, p + 60, 2);
         if (e_shentsize != 64 || !e_shoff || e_shoff > limit)
@@ -1852,6 +1919,29 @@ CUresult WINAPI cuModuleLoadData(CUmodule *module, const void *image) {
             if (sh_type != 8 && (sh_off > limit || sh_sz > limit - sh_off)) return CUDA_ERROR_INVALID_IMAGE;
             if (sh_type != 8 /* SHT_NOBITS */ && sh_off + sh_sz > sz)
                 sz = (size_t)(sh_off + sh_sz);
+        }
+        if (e_phoff && e_phnum16) {
+            uint64_t phnum = e_phnum16;
+            if (phnum == 0xFFFFU) {
+                /* PN_XNUM: real program header count lives in shdr[0].sh_info */
+                uint32_t sh0_info = 0;
+                memcpy(&sh0_info, p + e_shoff + 44, 4);
+                phnum = sh0_info;
+            }
+            if (e_phentsize != 56 || e_phoff > limit || phnum > (limit - e_phoff) / e_phentsize)
+                return CUDA_ERROR_INVALID_IMAGE;
+            size_t ph_end = (size_t)(e_phoff + phnum * e_phentsize);
+            if (ph_end > sz) sz = ph_end;
+            for (uint64_t i = 0; i < phnum; i++) {
+                const uint8_t *ph = p + e_phoff + (size_t)(i * e_phentsize);
+                uint64_t p_off = 0, p_filesz = 0;
+                memcpy(&p_off, ph + 8, 8);
+                memcpy(&p_filesz, ph + 32, 8);
+                if (p_off > limit || p_filesz > limit - p_off)
+                    return CUDA_ERROR_INVALID_IMAGE;
+                if (p_filesz && p_off + p_filesz > sz)
+                    sz = (size_t)(p_off + p_filesz);
+            }
         }
     } else {
         size_t slen = strnlen((const char *)p, limit);
@@ -1927,10 +2017,11 @@ CUresult WINAPI cuModuleLoad(CUmodule *module, const char *fname) {
 CUresult WINAPI cuModuleUnload(CUmodule hmod) {
     nvgpu_cuda_module_unload_args a = { .mod_id = (uint64_t)(uintptr_t)hmod };
     EnterCriticalSection(&g_lock);
-    CUresult st = require_context_locked();
+    CUcontext ctx = current() ? current() : g_primary;
+    CUresult st = ctx ? context_locked(CUDA_SELECT, &ctx) : CUDA_ERROR_INVALID_CONTEXT;
     if (st == CUDA_SUCCESS) {
         unix_call(NVGPU_CUDA_OP_MODULE_UNLOAD, &a);
-        if (!a.cu_result) invalidate_functions_locked(current(), a.mod_id);
+        if (!a.cu_result) invalidate_functions_locked(ctx, a.mod_id);
         st = a.cu_result;
     }
     LeaveCriticalSection(&g_lock);
@@ -2632,6 +2723,100 @@ CUresult WINAPI cuGraphExecDestroy(CUgraphExec hGraphExec) {
     return graph_op(&a);
 }
 
+typedef void (WINAPI *nvgpu_custream_cb_t)(CUstream hStream, CUresult status, void *userData);
+
+CUresult WINAPI cuStreamAddCallback(CUstream hStream, nvgpu_custream_cb_t callback,
+                                    void *userData, unsigned int flags) {
+    if (!callback || flags != 0) return CUDA_ERROR_INVALID_VALUE;
+    CUresult st = cuStreamSynchronize(hStream);
+    if (st == CUDA_SUCCESS) callback(hStream, CUDA_SUCCESS, userData);
+    return st;
+}
+
+CUresult WINAPI cuLaunchCooperativeKernel(CUfunction f,
+                                          unsigned int gridDimX, unsigned int gridDimY, unsigned int gridDimZ,
+                                          unsigned int blockDimX, unsigned int blockDimY, unsigned int blockDimZ,
+                                          unsigned int sharedMemBytes, CUstream hStream, void **kernelParams) {
+    return cuLaunchKernel(f, gridDimX, gridDimY, gridDimZ,
+                          blockDimX, blockDimY, blockDimZ,
+                          sharedMemBytes, hStream, kernelParams, NULL);
+}
+
+CUresult WINAPI cuModuleGetTexRef(void **pTexRef, CUmodule hmod, const char *name) {
+    (void)hmod; (void)name;
+    if (!pTexRef) return CUDA_ERROR_INVALID_VALUE;
+    *pTexRef = NULL;
+    return CUDA_ERROR_NOT_FOUND;
+}
+
+CUresult WINAPI cuImportExternalMemory(void **extMem_out, const void *memHandleDesc) {
+    (void)memHandleDesc;
+    if (!extMem_out) return CUDA_ERROR_INVALID_VALUE;
+    *extMem_out = NULL;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+CUresult WINAPI cuDestroyExternalMemory(void *extMem) {
+    return extMem ? CUDA_ERROR_NOT_SUPPORTED : CUDA_ERROR_INVALID_VALUE;
+}
+
+CUresult WINAPI cuExternalMemoryGetMappedBuffer(CUdeviceptr *devPtr, void *extMem, const void *bufferDesc) {
+    (void)extMem; (void)bufferDesc;
+    if (!devPtr) return CUDA_ERROR_INVALID_VALUE;
+    *devPtr = 0;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+CUresult WINAPI cuExternalMemoryGetMappedMipmappedArray(CUmipmappedArray *mipmap, void *extMem, const void *mipmapDesc) {
+    (void)extMem; (void)mipmapDesc;
+    if (!mipmap) return CUDA_ERROR_INVALID_VALUE;
+    *mipmap = NULL;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+CUresult WINAPI cuGLCtxCreate_v2(CUcontext *pCtx, unsigned int Flags, CUdevice device) {
+    (void)Flags; (void)device;
+    if (!pCtx) return CUDA_ERROR_INVALID_VALUE;
+    *pCtx = NULL;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+CUresult WINAPI cuGraphicsGLRegisterImage(void **pCudaResource, unsigned int image, unsigned int target, unsigned int Flags) {
+    (void)image; (void)target; (void)Flags;
+    if (!pCudaResource) return CUDA_ERROR_INVALID_VALUE;
+    *pCudaResource = NULL;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+CUresult WINAPI cuGraphicsResourceSetMapFlags_v2(void *resource, unsigned int flags) {
+    (void)resource; (void)flags;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+CUresult WINAPI cuGraphicsSubResourceGetMappedArray(CUarray *pArray, void *resource, unsigned int arrayIndex, unsigned int mipLevel) {
+    (void)resource; (void)arrayIndex; (void)mipLevel;
+    if (!pArray) return CUDA_ERROR_INVALID_VALUE;
+    *pArray = NULL;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+CUresult WINAPI cuGraphicsUnmapResources(unsigned int count, void **resources, CUstream hStream) {
+    (void)count; (void)resources; (void)hStream;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+CUresult WINAPI cuGraphicsUnregisterResource(void *resource) {
+    (void)resource;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+CUresult WINAPI cuGetExportTable(const void **ppExportTable, const void *pExportTableId) {
+    (void)pExportTableId;
+    if (!ppExportTable) return CUDA_ERROR_INVALID_VALUE;
+    *ppExportTable = NULL;
+    return CUDA_ERROR_NOT_FOUND;
+}
+
 /* ---- cuGetProcAddress ---- */
 typedef struct ProcEntry {
     const char *name;
@@ -2835,6 +3020,23 @@ static const ProcEntry g_procs[] = {
     { "cuGraphLaunch", (void *)cuGraphLaunch },
     { "cuGraphUpload", (void *)cuGraphUpload },
     { "cuGraphExecDestroy", (void *)cuGraphExecDestroy },
+    { "cuDeviceGetLuid", (void *)cuDeviceGetLuid },
+    { "cuDeviceGetProperties", (void *)cuDeviceGetProperties },
+    { "cuCtxGetId", (void *)cuCtxGetId },
+    { "cuStreamAddCallback", (void *)cuStreamAddCallback },
+    { "cuLaunchCooperativeKernel", (void *)cuLaunchCooperativeKernel },
+    { "cuModuleGetTexRef", (void *)cuModuleGetTexRef },
+    { "cuImportExternalMemory", (void *)cuImportExternalMemory },
+    { "cuDestroyExternalMemory", (void *)cuDestroyExternalMemory },
+    { "cuExternalMemoryGetMappedBuffer", (void *)cuExternalMemoryGetMappedBuffer },
+    { "cuExternalMemoryGetMappedMipmappedArray", (void *)cuExternalMemoryGetMappedMipmappedArray },
+    { "cuGLCtxCreate_v2", (void *)cuGLCtxCreate_v2 },
+    { "cuGraphicsGLRegisterImage", (void *)cuGraphicsGLRegisterImage },
+    { "cuGraphicsResourceSetMapFlags_v2", (void *)cuGraphicsResourceSetMapFlags_v2 },
+    { "cuGraphicsSubResourceGetMappedArray", (void *)cuGraphicsSubResourceGetMappedArray },
+    { "cuGraphicsUnmapResources", (void *)cuGraphicsUnmapResources },
+    { "cuGraphicsUnregisterResource", (void *)cuGraphicsUnregisterResource },
+    { "cuGetExportTable", (void *)cuGetExportTable },
     { NULL, NULL },
 };
 
