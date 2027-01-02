@@ -319,7 +319,7 @@ struct thunk_swapchain {
    void                       *staging_cpus[NVK_VKD_WSI_MAX_IMAGES];
    void                       *mtl_bufs[NVK_VKD_WSI_MAX_IMAGES];
    uint64_t                    staging_size;
-   bool                        packed_422;
+   uint32_t                    packed_mode;
    bool                        is_srgb;
    uint32_t                    next_idx;
    pthread_mutex_t             present_lock;
@@ -3834,7 +3834,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkCreateSwapchainKHR(
    sc->present_sem = resp->present_sem;
    sc->present_sem_id = resp->present_sem_id;
    sc->staging_size = resp->staging_size;
-   sc->packed_422 = (resp->wsi_flags & NVK_VKD_WSI_FLAG_PACK_422) != 0U;
+   sc->packed_mode = (resp->wsi_flags & NVK_VKD_WSI_FLAG_PACK_4X4) ? 2U
+                   : ((resp->wsi_flags & NVK_VKD_WSI_FLAG_PACK_422) ? 1U : 0U);
    sc->is_srgb = (resp->wsi_flags & NVK_VKD_WSI_FLAG_SRGB) != 0U;
    pthread_mutex_init(&sc->present_lock, NULL);
    pthread_cond_init(&sc->present_cond, NULL);
@@ -3858,8 +3859,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkCreateSwapchainKHR(
          void *cpu = NULL;
          if (thunk_map_memory_impl(dev, (VkDeviceMemory)resp->staging_mems[i], 0, resp->staging_size, NULL, &cpu) == VK_SUCCESS) {
             sc->staging_cpus[i] = cpu;
-            if (sc->mtl)
-               sc->mtl_bufs[i] = nvk_thunk_metal_create_buffer(sc->mtl, cpu, sc->height, sc->row_pitch);
+            if (sc->mtl) {
+               uint32_t buf_rows = (sc->packed_mode == 2U) ? ((sc->height + 3U) / 4U) : sc->height;
+               sc->mtl_bufs[i] = nvk_thunk_metal_create_buffer(sc->mtl, cpu, buf_rows, sc->row_pitch);
+            }
          }
       }
    }
@@ -4002,7 +4005,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkQueuePresentKHR(
          pthread_mutex_unlock(&sc->present_lock);
          nvk_thunk_metal_blit_and_present_telemetry(sc->mtl, sc->staging_cpus[img_idx], sc->mtl_bufs[img_idx],
                                                     sc->width, sc->height, sc->row_pitch,
-                                                    sc->packed_422 ? 1U : 0U, sc->is_srgb, wsi_fl,
+                                                    sc->packed_mode, sc->is_srgb, wsi_fl,
                                                     sc->width, sc->height, base_seq);
       }
       if (res == VK_SUCCESS && pid_info && pid_info->pPresentIds && i < pid_info->swapchainCount) {

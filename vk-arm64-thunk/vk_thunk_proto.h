@@ -77,10 +77,6 @@ enum nvk_vkd_op {
    NVK_VKD_OP_WSI_ACQUIRE              = 41,
    NVK_VKD_OP_WSI_PRESENT              = 42,
    NVK_VKD_OP_WSI_DESTROY_SWAPCHAIN    = 43,
-
-   /* VKD3D-Proton DXBC/DXIL -> SPIR-V native arm64 shader offload */
-   NVK_VKD_OP_VKD3D_COMPILE_DXIL       = 50,
-   NVK_VKD_OP_VKD3D_COMPILE_DXIL_EXPORT = 51,
 };
 
 struct nvk_vkd_hdr {
@@ -305,6 +301,7 @@ struct nvk_vkd_wsi_create_req {
 
 #define NVK_VKD_WSI_FLAG_PACK_422 (1U << 0)
 #define NVK_VKD_WSI_FLAG_SRGB     (1U << 1)
+#define NVK_VKD_WSI_FLAG_PACK_4X4 (1U << 2)
 
 struct nvk_vkd_wsi_create_resp {
    int32_t  vk_result;
