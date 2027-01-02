@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Deterministic Vulkan RPC & SPSC-ring marshaling code generator.
-Reads Mesa's vk.xml + nvk_entrypoints.h and emits:
+Reads Khronos vk.xml + vk_thunk_entrypoints.txt and emits:
   - gen_vk_thunk_ops.h
   - gen_vk_thunk_structs.h
   - gen_vk_thunk_client.inc
@@ -488,13 +488,21 @@ def main():
             "params": params,
         }
 
-    # Parse nvk_entrypoints.h
+    # Parse vk_thunk_entrypoints.txt (plain vk* names, or fallback header declarations)
     ep_text = Path(args.entrypoints).read_text()
-    nvk_eps = sorted(set(
-        "vk" + e for e in re.findall(
-            r"VKAPI_ATTR\s+[^\n]+\s+VKAPI_CALL\s+nvk_([A-Za-z0-9_]+)\s*\(", ep_text
-        )
-    ))
+    plain_eps = [
+        ln.strip()
+        for ln in ep_text.splitlines()
+        if ln.strip().startswith("vk") and not ln.strip().startswith("#")
+    ]
+    if plain_eps:
+        nvk_eps = sorted(set(plain_eps))
+    else:
+        nvk_eps = sorted(set(
+            "vk" + e for e in re.findall(
+                r"VKAPI_ATTR\s+[^\n]+\s+VKAPI_CALL\s+nvk_([A-Za-z0-9_]+)\s*\(", ep_text
+            )
+        ))
 
     # Decide which commands to generate
     def is_cmd_supported(cname):

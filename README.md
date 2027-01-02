@@ -4,12 +4,11 @@
 
 Windows gaming, Wine/Sikarugir launcher scripts, `d3d12-vm-proxy`, `vk-arm64-thunk`, `hags-shim`, `nvngx`, and a Wine 11 builtin PE `nvcuda.dll` + macOS `x86_64` `nvcuda.so` CUDA shim for running DirectX 11/12, Vulkan, and CUDA workloads on an external **NVIDIA GeForce RTX 5070 (GB205)** eGPU over USB4/Thunderbolt on Apple Silicon macOS.
 
-Part of the five-repo NVGPU stack:
+Part of the four-repo NVGPU stack:
 
-- **[nvgpu-apple-kext](https://github.com/roman01la/nvgpu-apple-kext)** — `NVGPUDirect.kext`, GSP-RM bring-up, compute/engine drivers, and `nvgpu-brokerd` (used by standalone CUDA workloads).
-- **[nvidia-linux-icd](https://github.com/roman01la/nvidia-linux-icd)** — Hypervisor.framework ARM64 Linux micro-VM (`nv-vm`) running the official NVIDIA 620.85.02 ARM64 Linux Vulkan ICD + native ARM64 VKD3D-Proton 3.2 (`nvidia-linux-d3d12`, the sole graphics backend).
-- **[mesa-nvk-macos](https://github.com/roman01la/mesa-nvk-macos)** — Native macOS port of open-source Mesa NVK + NAK producing Universal `libvulkan_nouveau.dylib`.
-- **win-stack** *(this repo)* — Non-destructive Wine/Sikarugir launchers, `d3d12-vm-proxy`, `vk-arm64-thunk`, `vkd3d-arm64-offload`, `hags-shim`, `nvngx`, Windows `nvcuda.dll` shim, and DX11/DX12/CUDA verification tests.
+- **[nvgpu-apple-kext](https://github.com/roman01la/nvgpu-apple-kext)** — `NVGPUDirect.kext`, GSP-RM bring-up, bare-metal CUDA 13 & compute/engine drivers, and `nvgpu-brokerd`.
+- **[nvidia-linux-icd](https://github.com/roman01la/nvidia-linux-icd)** — Hypervisor.framework ARM64 Linux micro-VM (`nv-vm`) running the official NVIDIA 620.85.02 ARM64 Linux Vulkan ICD + CUDA 13 + native ARM64 VKD3D-Proton 3.2 (`nvidia-linux-d3d12`, the sole graphics backend).
+- **win-stack** *(this repo)* — Non-destructive Wine/Sikarugir launchers, `d3d12-vm-proxy`, `vk-arm64-thunk`, `vkd3d-arm64-offload`, `hags-shim`, `nvngx`, Windows `nvcuda.dll` shim, vendored Khronos Vulkan headers/registry, and DX11/DX12/CUDA verification tests.
 - **[nvgpu-installer](https://github.com/roman01la/nvgpu-installer)** — Self-contained macOS `.pkg` installer, `nvgpu` CLI, and zero-Terminal **NVGPU Monitor** menu-bar app.
 
 ## Contents
@@ -23,7 +22,7 @@ Part of the five-repo NVGPU stack:
 | `vkd3d-arm64-offload/` | Hosts `build/tools/widl` plus the `build/vkd3d-proton-src` and `build/wine-widl-src` trees used by `nvidia-linux-icd` to cross-build guest ARM64 Linux `libvkd3d-proton.a`. |
 | `hags-shim/` | Universal (`x86_64` + `arm64`) `DYLD_INSERT_LIBRARIES` shim exposing WDDM 2.7/3.0 HAGS caps (`D3DKMTQueryAdapterInfo`) for DLSS 4 Multi-Frame Generation, plus Rosetta 2 / Wine CPU scheduling optimizations (`swtch_pri(0)`-free progressive `NtYieldExecution` backoff, engine-agnostic Win32 → macOS P-core QoS worker promotion, in-process `NtSetInformationThread` cache, and `win32u.so` `WindowFromPoint`/`ValidateRect` RPC cache). |
 | `nvngx/` | Open-source MIT NGX core loader (`nvngx.dll` / `_nvngx.dll`) with deterministic Authenticode PE signing (`sign_pe_authenticode.py` + `ngx_root.cer` root-store registration for `WinVerifyTrust` titles), powering DLSS 4 Super Resolution, Ray Reconstruction, and 2×–4× Multi-Frame Generation. |
-| `nvcuda-shim/` | Wine 11 builtin PE `nvcuda.dll` (`nvcuda=b`) + macOS `x86_64` `nvcuda.so` Unix-callout library linking `libnvgpu_compute.dylib`. |
+| `nvcuda-shim/` | Wine 11 builtin PE `nvcuda.dll` (`nvcuda=b`) + macOS `x86_64` `nvcuda.so` Unix-callout library loading universal `libcuda.dylib` over `nv-vm`. |
 | `scripts/build-sikarugir-cx26-opt.sh`, `patches/wine-cx26-opt/` | Builds the non-destructive `wine-cx26-opt/` CrossOver 26 + Proton performance overlay for Sikarugir Wine 11.0 (native `arm64` `wineserver` with `LATENCY_QOS_TIER_0` Mach pump + `SetCursorPos` throttle, `WINEMSYNC_QLIMIT=1024`, zero-syscall MSync wakeups & lazy `NtQuerySystemTime`, user-space 1 GHz `RDTSC` QPC, 128 B `futex_queue` + zero-lock `SRWLOCK` wakes, per-thread heap magazine, Proton zero-RPC MSync IOCP polls / `.mrdata` exception directory table / 60s threadpool timeout, and `win32u`/`kernelbase` rawinput & TZ caches). |
 | `tests/` | Windows x64 test binaries (`dx11_rtx5070_test.c`, `dx12_rtx5070_test.c`, `cuda_rtx5070_test.c`), `run_dx.py`, and offline `test_launchers.py`. |
 

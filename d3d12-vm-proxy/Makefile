@@ -3,7 +3,7 @@ UNIX_CC    := xcrun clang
 SDK        := $(shell xcrun --show-sdk-path)
 BUILD      := build
 THUNK_DIR  := $(abspath ../vk-arm64-thunk)
-MESA_INC      ?= $(abspath ../../mesa-nvk-macos/include)
+VK_INC        ?= $(abspath ../include)
 VKD3D_BLD_INC ?= $(abspath ../../nvidia-linux-icd/build/vkd3d-arm64-linux/include)
 VKD3D_SRC_INC ?= $(abspath ../vkd3d-arm64-offload/build/vkd3d-proton-src/include)
 PE_CFLAGS  := -O2 -Wall -Wextra -Wno-unused-parameter -Wno-discarded-qualifiers -I$(VKD3D_BLD_INC) -I$(VKD3D_SRC_INC)
@@ -18,7 +18,7 @@ $(BUILD):
 
 $(BUILD)/d3d12core.so: d3d12core_unix.c d3d12_vm_proto.h $(THUNK_DIR)/vk_thunk_proto.h $(THUNK_DIR)/vk_thunk_ring.h $(THUNK_DIR)/build/vk_thunk_metal.o $(THUNK_DIR)/build/vk_thunk_hud.o $(THUNK_DIR)/build/vk_thunk_mac_fg.o | $(BUILD)
 	$(UNIX_CC) -arch x86_64 -O2 -std=c11 -mmacosx-version-min=15.0 -isysroot $(SDK) \
-	  -I$(MESA_INC) -Wall -Wextra -Wno-unused-parameter -Wno-gnu-variable-sized-type-not-at-end \
+	  -I$(VK_INC) -Wall -Wextra -Wno-unused-parameter -Wno-gnu-variable-sized-type-not-at-end \
 	  -dynamiclib -install_name d3d12core.so \
 	  d3d12core_unix.c $(THUNK_DIR)/build/vk_thunk_metal.o $(THUNK_DIR)/build/vk_thunk_hud.o $(THUNK_DIR)/build/vk_thunk_mac_fg.o \
 	  -framework AppKit -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework CoreGraphics -framework CoreText -framework IOKit \

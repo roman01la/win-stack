@@ -9,12 +9,35 @@ typedef int CUresult;
 typedef int CUdevice;
 typedef uint64_t CUdeviceptr;
 typedef void *CUcontext, *CUmodule, *CUfunction, *CUstream, *CUevent;
+typedef void *CUarray, *CUmipmappedArray, *CUgraph, *CUgraphExec;
+typedef uint64_t CUtexObject;
+typedef size_t (WINAPI *CUoccupancyB2DSize)(int blockSize);
+
+typedef struct { size_t Width, Height; int Format; unsigned int NumChannels; } CUDA_ARRAY_DESCRIPTOR;
+typedef struct {
+    size_t srcXInBytes, srcY; int srcMemoryType; const void *srcHost;
+    CUdeviceptr srcDevice; CUarray srcArray; size_t srcPitch;
+    size_t dstXInBytes, dstY; int dstMemoryType; void *dstHost;
+    CUdeviceptr dstDevice; CUarray dstArray; size_t dstPitch;
+    size_t WidthInBytes, Height;
+} CUDA_MEMCPY2D;
+typedef struct {
+    int resType;
+    union {
+        struct { CUarray hArray; } array;
+        struct { int reserved[32]; } reserved;
+    } res;
+    unsigned int flags;
+} CUDA_RESOURCE_DESC;
+typedef struct {
+    int addressMode[3]; int filterMode; unsigned int flags; unsigned int maxAnisotropy;
+    int mipmapFilterMode; float mipmapLevelBias, minMipmapLevelClamp, maxMipmapLevelClamp;
+    float borderColor[4]; int reserved[12];
+} CUDA_TEXTURE_DESC;
 
 #define CHECK(expr) do { CUresult _r = (expr); if (_r != 0) { fprintf(stderr, "FAIL: %s -> CUresult=%d\n", #expr, _r); return 1; } } while (0)
 
-/* Real PTX kernel JIT-compiled to sm_120 SASS inside nv-vm by NVIDIA libnvidia-ptxjitcompiler.
- * Mixed argument types (u32 base, u32 step, u64 out_ptr) test both extra[] packed buffers
- * and kernelParams** exact cuFuncGetParamInfo packing! */
+/* Real PTX kernels JIT-compiled to sm_120 SASS inside nv-vm by NVIDIA libnvidia-ptxjitcompiler. */
 static const char PTX_MIXED_ARGS[] =
     ".version 8.5\n"
     ".target sm_90\n"
@@ -36,7 +59,33 @@ static const char PTX_MIXED_ARGS[] =
     "    add.u64 %rd3, %rd1, %rd2;\n"
     "    st.global.u32 [%rd3], %r4;\n"
     "    ret;\n"
+    "}\n"
+    ".visible .entry sample_tex_1d2d(\n"
+    "    .param .u64 p_tex,\n"
+    "    .param .u64 p_out\n"
+    ")\n"
+    "{\n"
+    "    .reg .u32 %r<3>;\n"
+    "    .reg .u64 %rd<5>;\n"
+    "    .reg .f32 %f<7>;\n"
+    "    ld.param.u64 %rd1, [p_tex];\n"
+    "    ld.param.u64 %rd2, [p_out];\n"
+    "    mov.u32 %r1, %tid.x;\n"
+    "    cvt.rn.f32.u32 %f1, %r1;\n"
+    "    add.f32 %f1, %f1, 0f3F000000;\n"
+    "    mov.f32 %f2, 0f3F000000;\n"
+    "    tex.2d.v4.f32.f32 {%f3, %f4, %f5, %f6}, [%rd1, {%f1, %f2}];\n"
+    "    mul.wide.u32 %rd3, %r1, 4;\n"
+    "    add.u64 %rd4, %rd2, %rd3;\n"
+    "    st.global.f32 [%rd4], %f3;\n"
+    "    ret;\n"
     "}\n";
+
+static int g_win_cb_calls = 0;
+static size_t WINAPI win_b2d_cb(int blockSize) {
+    g_win_cb_calls++;
+    return (size_t)blockSize * 8U;
+}
 
 typedef struct {
     CUcontext ctx;
@@ -83,16 +132,28 @@ int main(void) {
     LOAD(CUresult, cuEventQuery, (CUevent));
     LOAD(CUresult, cuGetProcAddress_v2, (const char *, void **, int, uint64_t, int *));
     LOAD(CUresult, cuMemAlloc_v2, (CUdeviceptr *, size_t));
+    LOAD(CUresult, cuMemAllocPitch_v2, (CUdeviceptr *, size_t *, size_t, size_t, unsigned));
     LOAD(CUresult, cuMemFree_v2, (CUdeviceptr));
+    LOAD(CUresult, cuMemAllocManaged, (CUdeviceptr *, size_t, unsigned));
+    LOAD(CUresult, cuMemAdvise, (CUdeviceptr, size_t, int, CUdevice));
+    LOAD(CUresult, cuMemPrefetchAsync, (CUdeviceptr, size_t, CUdevice, CUstream));
+    LOAD(CUresult, cuPointerGetAttribute, (void *, int, CUdeviceptr));
     LOAD(CUresult, cuMemcpyHtoD_v2, (CUdeviceptr, const void *, size_t));
     LOAD(CUresult, cuMemcpyDtoH_v2, (void *, CUdeviceptr, size_t));
     LOAD(CUresult, cuMemcpyDtoD_v2, (CUdeviceptr, CUdeviceptr, size_t));
+    LOAD(CUresult, cuMemcpy2D_v2, (const CUDA_MEMCPY2D *));
     LOAD(CUresult, cuMemsetD8Async, (CUdeviceptr, unsigned char, size_t, CUstream));
     LOAD(CUresult, cuMemsetD32_v2, (CUdeviceptr, unsigned, size_t));
+    LOAD(CUresult, cuArrayCreate_v2, (CUarray *, const CUDA_ARRAY_DESCRIPTOR *));
+    LOAD(CUresult, cuArrayDestroy, (CUarray));
+    LOAD(CUresult, cuTexObjectCreate, (CUtexObject *, const CUDA_RESOURCE_DESC *, const CUDA_TEXTURE_DESC *, const void *));
+    LOAD(CUresult, cuTexObjectDestroy, (CUtexObject));
     LOAD(CUresult, cuModuleLoadData, (CUmodule *, const void *));
     LOAD(CUresult, cuModuleUnload, (CUmodule));
     LOAD(CUresult, cuModuleGetFunction, (CUfunction *, CUmodule, const char *));
     LOAD(CUresult, cuFuncGetAttribute, (int *, int, CUfunction));
+    LOAD(CUresult, cuOccupancyMaxActiveBlocksPerMultiprocessor, (int *, CUfunction, int, size_t));
+    LOAD(CUresult, cuOccupancyMaxPotentialBlockSize, (int *, int *, CUfunction, CUoccupancyB2DSize, size_t, int));
     LOAD(CUresult, cuLaunchKernel, (CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream, void **, void **));
     LOAD(CUresult, cuStreamCreate, (CUstream *, unsigned));
     LOAD(CUresult, cuStreamDestroy_v2, (CUstream));
@@ -102,6 +163,12 @@ int main(void) {
     LOAD(CUresult, cuEventRecord, (CUevent, CUstream));
     LOAD(CUresult, cuEventSynchronize, (CUevent));
     LOAD(CUresult, cuEventElapsedTime, (float *, CUevent, CUevent));
+    LOAD(CUresult, cuStreamBeginCapture_v2, (CUstream, int));
+    LOAD(CUresult, cuStreamEndCapture, (CUstream, CUgraph *));
+    LOAD(CUresult, cuGraphInstantiateWithFlags, (CUgraphExec *, CUgraph, unsigned long long));
+    LOAD(CUresult, cuGraphLaunch, (CUgraphExec, CUstream));
+    LOAD(CUresult, cuGraphExecDestroy, (CUgraphExec));
+    LOAD(CUresult, cuGraphDestroy, (CUgraph));
 
     CHECK(cuInit(0));
     void *proc = NULL;
@@ -172,11 +239,12 @@ int main(void) {
     printf("PASS: VRAM H2D/D2D/D2H + MemsetD32 exact (%zu bytes)\n", N * 4);
 
     CUmodule mod = NULL;
-    CUfunction fn = NULL;
+    CUfunction fn = NULL, fn_tex = NULL;
     CUstream strm = NULL;
     CUevent ev0 = NULL, ev1 = NULL;
     CHECK(cuModuleLoadData(&mod, PTX_MIXED_ARGS));
     CHECK(cuModuleGetFunction(&fn, mod, "mixed_args"));
+    CHECK(cuModuleGetFunction(&fn_tex, mod, "sample_tex_1d2d"));
     int nregs = 0, binver = 0;
     CHECK(cuFuncGetAttribute(&nregs, 4, fn));
     CHECK(cuFuncGetAttribute(&binver, 6, fn));
@@ -250,6 +318,68 @@ int main(void) {
         }
     }
     printf("PASS: PTX JIT mixed float/u32/u64* arguments via kernelParams**\n");
+
+    /* Roadmap Sections 3 & 4: Managed Memory, Pitched 2D + TexObject, Occupancy, CUDA Graphs */
+    CUdeviceptr d_um = 0;
+    CHECK(cuMemAllocManaged(&d_um, 128, 1));
+    unsigned int is_mgd = 0;
+    CHECK(cuPointerGetAttribute(&is_mgd, 8, d_um));
+    if (is_mgd != 1) return 1;
+    CHECK(cuMemAdvise(d_um, 128, 3, dev));
+    CHECK(cuMemPrefetchAsync(d_um, 128, dev, strm));
+    CHECK(cuMemFree_v2(d_um));
+
+    CUdeviceptr d_pitch = 0;
+    size_t pitch = 0;
+    CHECK(cuMemAllocPitch_v2(&d_pitch, &pitch, 32 * sizeof(float), 1, 4));
+    float tex_in[32], tex_out[32] = {0};
+    for (int i = 0; i < 32; i++) tex_in[i] = (float)i * 2.5f + 1.0f;
+    CUDA_ARRAY_DESCRIPTOR ad = { 32, 1, 0x20 /* FLOAT */, 1 };
+    CUarray arr = NULL;
+    CHECK(cuArrayCreate_v2(&arr, &ad));
+    CUDA_MEMCPY2D c2 = {0};
+    c2.srcMemoryType = 1; c2.srcHost = tex_in; c2.srcPitch = sizeof(tex_in);
+    c2.dstMemoryType = 3; c2.dstArray = arr;
+    c2.WidthInBytes = sizeof(tex_in); c2.Height = 1;
+    CHECK(cuMemcpy2D_v2(&c2));
+    CUDA_RESOURCE_DESC rd = {0};
+    rd.resType = 0; rd.res.array.hArray = arr;
+    CUDA_TEXTURE_DESC td = {0};
+    td.addressMode[0] = 1; td.addressMode[1] = 1; td.addressMode[2] = 1;
+    CUtexObject tex = 0;
+    CHECK(cuTexObjectCreate(&tex, &rd, &td, NULL));
+    void *targs[] = { &tex, &d_pitch };
+    CHECK(cuLaunchKernel(fn_tex, 1, 1, 1, 32, 1, 1, 0, strm, targs, NULL));
+    CHECK(cuStreamSynchronize(strm));
+    CHECK(cuMemcpyDtoH_v2(tex_out, d_pitch, sizeof(tex_out)));
+    if (memcmp(tex_in, tex_out, sizeof(tex_in)) != 0) return 1;
+    CHECK(cuTexObjectDestroy(tex));
+    CHECK(cuArrayDestroy(arr));
+    CHECK(cuMemFree_v2(d_pitch));
+
+    int act_blks = 0, min_grid = 0, best_blk = 0;
+    CHECK(cuOccupancyMaxActiveBlocksPerMultiprocessor(&act_blks, fn, 128, 0));
+    CHECK(cuOccupancyMaxPotentialBlockSize(&min_grid, &best_blk, fn, win_b2d_cb, 0, 256));
+    if (act_blks <= 0 || g_win_cb_calls <= 0 || best_blk <= 0 || min_grid <= 0) return 1;
+
+    CUstream cap_strm = NULL;
+    CUgraph graph = NULL;
+    CUgraphExec gexec = NULL;
+    CHECK(cuStreamCreate(&cap_strm, 1));
+    CHECK(cuStreamBeginCapture_v2(cap_strm, 0));
+    uint32_t gbase = 777, gstep = 3;
+    void *gargv[] = { &gbase, &gstep, &d_b };
+    CHECK(cuLaunchKernel(fn, 1, 1, 1, 32, 1, 1, 0, cap_strm, gargv, NULL));
+    CHECK(cuStreamEndCapture(cap_strm, &graph));
+    CHECK(cuGraphInstantiateWithFlags(&gexec, graph, 0));
+    CHECK(cuGraphLaunch(gexec, cap_strm));
+    CHECK(cuStreamSynchronize(cap_strm));
+    CHECK(cuMemcpyDtoH_v2(h_out, d_b, 32 * 4));
+    for (uint32_t i = 0; i < 32; i++) if (h_out[i] != 777U + 3U * i) return 1;
+    CHECK(cuGraphExecDestroy(gexec));
+    CHECK(cuGraphDestroy(graph));
+    CHECK(cuStreamDestroy_v2(cap_strm));
+    printf("PASS: Managed UVM, 2D CUarray/CUtexObject, Win64 Occupancy callback, and CUDA Graphs\n");
 
     CHECK(cuEventDestroy_v2(ev0));
     CHECK(cuEventDestroy_v2(ev1));

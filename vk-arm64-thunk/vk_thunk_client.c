@@ -3633,6 +3633,38 @@ static VKAPI_ATTR void VKAPI_CALL thunk_vkSubmitDebugUtilsMessageEXT(
    const VkDebugUtilsMessengerCallbackDataEXT *pCallbackData) {
    (void)instance; (void)messageSeverity; (void)messageTypes; (void)pCallbackData;
 }
+static VKAPI_ATTR VkResult VKAPI_CALL thunk_fast_vkSetDebugUtilsObjectNameEXT(
+   VkDevice device, const VkDebugUtilsObjectNameInfoEXT *pNameInfo) {
+   (void)device; (void)pNameInfo;
+   return VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL thunk_fast_vkSetDebugUtilsObjectTagEXT(
+   VkDevice device, const VkDebugUtilsObjectTagInfoEXT *pTagInfo) {
+   (void)device; (void)pTagInfo;
+   return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL thunk_fast_vkQueueBeginDebugUtilsLabelEXT(
+   VkQueue queue, const VkDebugUtilsLabelEXT *pLabelInfo) {
+   (void)queue; (void)pLabelInfo;
+}
+static VKAPI_ATTR void VKAPI_CALL thunk_fast_vkQueueEndDebugUtilsLabelEXT(VkQueue queue) {
+   (void)queue;
+}
+static VKAPI_ATTR void VKAPI_CALL thunk_fast_vkQueueInsertDebugUtilsLabelEXT(
+   VkQueue queue, const VkDebugUtilsLabelEXT *pLabelInfo) {
+   (void)queue; (void)pLabelInfo;
+}
+static VKAPI_ATTR void VKAPI_CALL thunk_fast_vkCmdBeginDebugUtilsLabelEXT(
+   VkCommandBuffer commandBuffer, const VkDebugUtilsLabelEXT *pLabelInfo) {
+   (void)commandBuffer; (void)pLabelInfo;
+}
+static VKAPI_ATTR void VKAPI_CALL thunk_fast_vkCmdEndDebugUtilsLabelEXT(VkCommandBuffer commandBuffer) {
+   (void)commandBuffer;
+}
+static VKAPI_ATTR void VKAPI_CALL thunk_fast_vkCmdInsertDebugUtilsLabelEXT(
+   VkCommandBuffer commandBuffer, const VkDebugUtilsLabelEXT *pLabelInfo) {
+   (void)commandBuffer; (void)pLabelInfo;
+}
 static VKAPI_ATTR VkResult VKAPI_CALL thunk_vkGetBufferOpaqueCaptureDescriptorDataEXT(
    VkDevice device, const VkBufferCaptureDescriptorDataInfoEXT *pInfo, void *pData) {
    if (!pInfo || !pData) return VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
@@ -4637,6 +4669,14 @@ static PFN_vkVoidFunction thunk_lookup_proc(const char *name) {
    MAP(vkCreateDebugUtilsMessengerEXT);
    MAP(vkDestroyDebugUtilsMessengerEXT);
    MAP(vkSubmitDebugUtilsMessageEXT);
+   MAP_ALIAS(vkSetDebugUtilsObjectNameEXT, fast_vkSetDebugUtilsObjectNameEXT);
+   MAP_ALIAS(vkSetDebugUtilsObjectTagEXT, fast_vkSetDebugUtilsObjectTagEXT);
+   MAP_ALIAS(vkQueueBeginDebugUtilsLabelEXT, fast_vkQueueBeginDebugUtilsLabelEXT);
+   MAP_ALIAS(vkQueueEndDebugUtilsLabelEXT, fast_vkQueueEndDebugUtilsLabelEXT);
+   MAP_ALIAS(vkQueueInsertDebugUtilsLabelEXT, fast_vkQueueInsertDebugUtilsLabelEXT);
+   MAP_ALIAS(vkCmdBeginDebugUtilsLabelEXT, fast_vkCmdBeginDebugUtilsLabelEXT);
+   MAP_ALIAS(vkCmdEndDebugUtilsLabelEXT, fast_vkCmdEndDebugUtilsLabelEXT);
+   MAP_ALIAS(vkCmdInsertDebugUtilsLabelEXT, fast_vkCmdInsertDebugUtilsLabelEXT);
    MAP(vkGetBufferOpaqueCaptureDescriptorDataEXT);
    MAP(vkGetImageOpaqueCaptureDescriptorDataEXT);
    MAP(vkGetImageViewOpaqueCaptureDescriptorDataEXT);

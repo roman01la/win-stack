@@ -7,9 +7,11 @@ all: shim thunk d3d12-proxy hags ngx tests
 
 shim:
 	$(MAKE) -C nvcuda-shim
+	$(MAKE) -C nvoptix-shim
 
 install-shim:
 	$(MAKE) -C nvcuda-shim install
+	$(MAKE) -C nvoptix-shim install
 
 thunk:
 	$(MAKE) -C vk-arm64-thunk all
@@ -39,10 +41,12 @@ check-offline:
 	$(MAKE) -C hags-shim check
 	$(MAKE) -C nvngx check
 	$(MAKE) -C nvcuda-shim check
+	$(MAKE) -C nvoptix-shim check
 	python3 -m unittest discover -s tests -p 'test_*.py' -v
 
 clean:
 	$(MAKE) -C nvcuda-shim clean
+	$(MAKE) -C nvoptix-shim clean
 	$(MAKE) -C vk-arm64-thunk clean
 	$(MAKE) -C d3d12-vm-proxy clean
 	$(MAKE) -C hags-shim clean

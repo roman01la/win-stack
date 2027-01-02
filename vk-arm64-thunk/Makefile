@@ -1,14 +1,13 @@
 CC       := xcrun clang
 SDK      := $(shell xcrun --show-sdk-path)
-MESA_DIR := $(abspath ../../mesa-nvk-macos)
-VK_XML   := $(MESA_DIR)/src/vulkan/registry/vk.xml
-NVK_EPS  := $(MESA_DIR)/build-macos/src/nouveau/vulkan/nvk_entrypoints.h
-VK_INC   := $(MESA_DIR)/include
+VK_XML    := registry/vk.xml
+THUNK_EPS := registry/vk_thunk_entrypoints.txt
+VK_INC    := $(abspath ../include)
 VK_LOADER_LIB := $(abspath ../Vulkan-Loader/build-universal/loader)
 BUILD    := build
 GEN      := $(BUILD)/gen
 
-COMMON_FLAGS := -mmacosx-version-min=15.0 -isysroot $(SDK) -DVK_ENABLE_BETA_EXTENSIONS -I. -I$(GEN) -I$(VK_INC) -I$(MESA_DIR)/src/vulkan/wsi -Wall -Wno-unused-parameter -Wno-unused-function -Wno-deprecated-declarations -Wno-missing-field-initializers
+COMMON_FLAGS := -mmacosx-version-min=15.0 -isysroot $(SDK) -DVK_ENABLE_BETA_EXTENSIONS -I. -I$(GEN) -I$(VK_INC) -Wall -Wno-unused-parameter -Wno-unused-function -Wno-deprecated-declarations -Wno-missing-field-initializers
 
 .PHONY: all gen clean
 
@@ -16,8 +15,8 @@ all: $(BUILD)/libvulkan_nouveau_thunk.dylib $(BUILD)/nouveau_thunk_icd.x86_64.js
 
 gen: $(GEN)/gen_vk_thunk_ops.h $(GEN)/gen_vk_thunk_structs.h $(GEN)/gen_vk_thunk_client.inc $(GEN)/gen_vk_thunk_server.inc
 
-$(GEN)/gen_vk_thunk_ops.h $(GEN)/gen_vk_thunk_structs.h $(GEN)/gen_vk_thunk_client.inc $(GEN)/gen_vk_thunk_server.inc: gen_vk_thunk.py $(VK_XML) $(NVK_EPS)
-	python3 gen_vk_thunk.py --xml $(VK_XML) --entrypoints $(NVK_EPS) --out-dir $(GEN)
+$(GEN)/gen_vk_thunk_ops.h $(GEN)/gen_vk_thunk_structs.h $(GEN)/gen_vk_thunk_client.inc $(GEN)/gen_vk_thunk_server.inc: gen_vk_thunk.py $(VK_XML) $(THUNK_EPS)
+	python3 gen_vk_thunk.py --xml $(VK_XML) --entrypoints $(THUNK_EPS) --out-dir $(GEN)
 
 $(BUILD)/vk_thunk_metal.o: vk_thunk_metal.m vk_thunk_metal.h vk_thunk_hud.h vk_thunk_mac_fg.h | $(BUILD)
 	$(CC) -arch x86_64 -O2 -fPIC $(COMMON_FLAGS) -c $< -o $@
