@@ -53,9 +53,10 @@ struct d3d12_unix_state {
    uint32_t                  direct_chan_stride;
    uint32_t                  direct_max_pay;
 
-   /* Permanent zero-copy 1:1 DART g_ram mmap (2016 MiB) */
+   /* Permanent zero-copy 1:1 DART g_ram mmap (2016 MiB) + retained shm FD for 4K DMA32 stitching */
    uint8_t                  *g_ram_cpu;
    uint64_t                  g_ram_size;
+   int                       g_ram_fd;
 
    /* Shared 64 KiB fence completion pool */
    uint8_t                  *sem_pool_cpu;
@@ -77,6 +78,7 @@ static struct d3d12_unix_state g_st = {
    .init_lock = PTHREAD_MUTEX_INITIALIZER,
    .sock = -1,
    .wake_sock = -1,
+   .g_ram_fd = -1,
    .wake_lock = OS_UNFAIR_LOCK_INIT,
    .sock_lock = PTHREAD_MUTEX_INITIALIZER,
    .sync_lock = PTHREAD_MUTEX_INITIALIZER,
@@ -351,10 +353,13 @@ static int ensure_connected(void) {
       struct nvk_thunk_mem_bridge_info bi;
       memcpy(&bi, mresp, sizeof(bi));
       void *rp = mmap(NULL, (size_t)bi.slab_size, PROT_READ | PROT_WRITE, MAP_SHARED, ram_fd, 0);
-      close(ram_fd);
       if (rp != MAP_FAILED) {
+         fcntl(ram_fd, F_SETFD, FD_CLOEXEC);
+         g_st.g_ram_fd = ram_fd;
          g_st.g_ram_cpu = (uint8_t *)rp;
          g_st.g_ram_size = bi.slab_size;
+      } else {
+         close(ram_fd);
       }
    } else if (ram_fd >= 0) close(ram_fd);
    free(mresp);
@@ -931,6 +936,63 @@ static NTSTATUS uop_get_last_layer(void *raw) {
    return STATUS_SUCCESS;
 }
 
+static NTSTATUS uop_stitch_gram(void *raw) {
+   struct d3d12_uop_stitch_gram_args *a = (struct d3d12_uop_stitch_gram_args *)raw;
+   a->out_base_ptr = 0;
+   a->out_total_bytes = 0;
+   a->out_data_ptr = 0;
+   int rc = ensure_connected();
+   if (rc != 0) { a->status = rc; return STATUS_SUCCESS; }
+   if (g_st.g_ram_fd < 0 || a->num_extents == 0 || !a->extents_ptr || a->page_sub_off >= 4096U) {
+      a->status = -EINVAL;
+      return STATUS_SUCCESS;
+   }
+   const struct d3d12_gram_page_extent *exts =
+      (const struct d3d12_gram_page_extent *)(uintptr_t)a->extents_ptr;
+   uint64_t total_pages = 0;
+   uint64_t max_gram_pages = g_st.g_ram_size >> 12;
+   for (uint32_t i = 0; i < a->num_extents; i++) {
+      if (exts[i].num_pages == 0 ||
+          (uint64_t)exts[i].gram_page + (uint64_t)exts[i].num_pages > max_gram_pages) {
+         a->status = -ERANGE;
+         return STATUS_SUCCESS;
+      }
+      total_pages += exts[i].num_pages;
+   }
+   size_t total_bytes = (size_t)(total_pages << 12);
+   uint8_t *base = (uint8_t *)mmap(NULL, total_bytes, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+   if (base == MAP_FAILED) {
+      a->status = errno ? -errno : -ENOMEM;
+      return STATUS_SUCCESS;
+   }
+   size_t cur_off = 0;
+   for (uint32_t i = 0; i < a->num_extents; i++) {
+      size_t elen = (size_t)exts[i].num_pages << 12;
+      off_t  goff = (off_t)exts[i].gram_page << 12;
+      void *r = mmap(base + cur_off, elen, PROT_READ | PROT_WRITE,
+                     MAP_SHARED | MAP_FIXED, g_st.g_ram_fd, goff);
+      if (r == MAP_FAILED) {
+         int err = errno;
+         munmap(base, total_bytes);
+         a->status = err ? -err : -ENOMEM;
+         return STATUS_SUCCESS;
+      }
+      cur_off += elen;
+   }
+   a->out_base_ptr = (uint64_t)(uintptr_t)base;
+   a->out_total_bytes = (uint64_t)total_bytes;
+   a->out_data_ptr = (uint64_t)(uintptr_t)(base + a->page_sub_off);
+   a->status = 0;
+   return STATUS_SUCCESS;
+}
+
+static NTSTATUS uop_unstitch_gram(void *raw) {
+   struct d3d12_uop_unstitch_gram_args *a = (struct d3d12_uop_unstitch_gram_args *)raw;
+   if (a && a->base_ptr && a->total_bytes)
+      munmap((void *)(uintptr_t)a->base_ptr, (size_t)a->total_bytes);
+   return STATUS_SUCCESS;
+}
+
 __attribute__((visibility("default")))
 const unixlib_entry_t __wine_unix_call_funcs[] = {
    uop_init,           /* 0: D3D12_UOP_INIT */
@@ -945,4 +1007,6 @@ const unixlib_entry_t __wine_unix_call_funcs[] = {
    uop_metal_destroy,  /* 9: D3D12_UOP_METAL_DESTROY */
    uop_free_buf,       /* 10: D3D12_UOP_FREE_BUF */
    uop_get_last_layer, /* 11: D3D12_UOP_GET_LAST_LAYER */
+   uop_stitch_gram,    /* 12: D3D12_UOP_STITCH_GRAM */
+   uop_unstitch_gram,  /* 13: D3D12_UOP_UNSTITCH_GRAM */
 };

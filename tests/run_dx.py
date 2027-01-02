@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("api", choices=["dx11", "dx12", "nvapi", "nvofapi"])
-    parser.add_argument("--launcher", choices=["wine-rtx5070", "sikarugir-rtx5070"], default="wine-rtx5070")
+    parser.add_argument("--launcher", choices=["sikarugir-rtx5070"], default="sikarugir-rtx5070")
     args = parser.parse_args()
     app = ROOT / "tests" / (args.api + "_rtx5070_test.exe")
     nvdir = ROOT / "dxvk-nvapi/x64"

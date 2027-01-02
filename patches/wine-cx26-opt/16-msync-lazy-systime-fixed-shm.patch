@@ -1,0 +1,192 @@
+diff --git a/dlls/ntdll/unix/msync.c b/dlls/ntdll/unix/msync.c
+index 5d9efdb..106171a 100644
+--- a/dlls/ntdll/unix/msync.c
++++ b/dlls/ntdll/unix/msync.c
+@@ -473,9 +473,12 @@ int do_msync(void)
+     return do_msync_cached;
+ }
+ 
++#define MSYNC_MAX_SHM_ENTRIES 16384
++
+ static const mach_vm_size_t shm_tid_size = 64 * 1024 * 1024; /* 64 MB to index 24 bit tids */
+-static void **shm_addrs;
+-static int shm_addrs_size;  /* length of the allocated shm_addrs array */
++static void *shm_addrs[MSYNC_MAX_SHM_ENTRIES];
++static unsigned int shm_idx_shift;
++static unsigned int shm_off_mask;
+ static long pagesize;
+ 
+ typedef struct
+@@ -561,50 +564,48 @@ static os_unfair_lock shm_addrs_lock = OS_UNFAIR_LOCK_INIT;
+ 
+ static void *get_shm_slow( unsigned int idx )
+ {
+-    int entry  = (idx * 16) / pagesize;
+-    int offset = (idx * 16) % pagesize;
+-    void *ret;
+-
+-    os_unfair_lock_lock( &shm_addrs_lock );
++    unsigned int entry  = idx >> shm_idx_shift;
++    unsigned int offset = (idx << 4) & shm_off_mask;
++    void *base;
+ 
+-    if (entry >= shm_addrs_size)
++    if (entry >= MSYNC_MAX_SHM_ENTRIES)
+     {
+-        int new_size = max(shm_addrs_size * 2, entry + 1);
+-
+-        if (!(shm_addrs = realloc( shm_addrs, new_size * sizeof(shm_addrs[0]) )))
+-            ERR("Failed to grow shm_addrs array to size %d.\n", shm_addrs_size);
+-        memset( shm_addrs + shm_addrs_size, 0, (new_size - shm_addrs_size) * sizeof(shm_addrs[0]) );
+-        shm_addrs_size = new_size;
++        ERR("shm entry %u exceeds MSYNC_MAX_SHM_ENTRIES (%u).\n", entry, MSYNC_MAX_SHM_ENTRIES);
++        return NULL;
+     }
+ 
+-    if (!shm_addrs[entry])
+-    {
+-        void *addr = request_shm_from_server( entry, 0 );
+-        if (!addr)
+-            ERR("Failed to map page %d (offset %#lx).\n", entry, entry * pagesize);
++    os_unfair_lock_lock( &shm_addrs_lock );
+ 
+-        TRACE("Mapping page %d at %p.\n", entry, addr);
++    base = __atomic_load_n( &shm_addrs[entry], __ATOMIC_RELAXED );
++    if (!base)
++    {
++        base = request_shm_from_server( entry, 0 );
++        if (!base)
++            ERR("Failed to map page %u (offset %#lx).\n", entry, (unsigned long)entry * pagesize);
+ 
+-        if (__sync_val_compare_and_swap( &shm_addrs[entry], 0, addr ))
+-            mach_vm_deallocate( mach_task_self(), (mach_vm_address_t)addr, pagesize ); /* someone beat us to it */
++        TRACE("Mapping page %u at %p.\n", entry, base);
++        __atomic_store_n( &shm_addrs[entry], base, __ATOMIC_RELEASE );
+     }
+ 
+-    ret = (void *)((unsigned long)shm_addrs[entry] + offset);
+-
+     os_unfair_lock_unlock( &shm_addrs_lock );
+ 
+-    return ret;
++    return base ? (char *)base + offset : NULL;
+ }
+ 
+ static inline void *get_shm( const unsigned int idx )
+ {
+-    int entry = idx >> (vm_kernel_page_shift - 4);
+-    int offset = (idx << 4) & vm_kernel_page_mask;
++    unsigned int entry  = idx >> shm_idx_shift;
++    unsigned int offset = (idx << 4) & shm_off_mask;
++    void *base;
+ 
+-    if (entry >= shm_addrs_size || !shm_addrs[entry])
++    if (__builtin_expect( entry >= MSYNC_MAX_SHM_ENTRIES, 0 ))
+         return get_shm_slow( idx );
+ 
+-    return (void *)((unsigned long)shm_addrs[entry] + offset);
++    base = __atomic_load_n( &shm_addrs[entry], __ATOMIC_ACQUIRE );
++    if (__builtin_expect( !base, 0 ))
++        return get_shm_slow( idx );
++
++    return (char *)base + offset;
+ }
+ 
+ void msync_close( int obj )
+@@ -663,6 +664,8 @@ void msync_init(void)
+         snprintf( message_port_name, 28, "wine-%lx-msync", (unsigned long)st.st_ino );
+ 
+     pagesize = (long)vm_kernel_page_size;
++    shm_idx_shift = (unsigned int)vm_kernel_page_shift - 4;
++    shm_off_mask = (unsigned int)vm_kernel_page_mask;
+ 
+     if (getenv("WINEMSYNC_SPINS"))
+     {
+@@ -671,9 +674,6 @@ void msync_init(void)
+         if (spins >= 0) msync_register_spins = spins;
+     }
+ 
+-    shm_addrs = calloc( 128, sizeof(shm_addrs[0]) );
+-    shm_addrs_size = 128;
+-
+     /* Bootstrap mach wineserver communication */
+ 
+     mach_msg2_trap = (mach_msg2_trap_ptr_t)dlsym( dlhandle, "mach_msg2_trap" );
+@@ -893,9 +893,9 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
+     int current_tid = 0;
+     static __thread void *objs_shm[MAXIMUM_WAIT_OBJECTS];
+     int *alert_obj_shm = NULL;
+-    LARGE_INTEGER now;
++    BOOL has_end = FALSE;
+     int single_wait = 0;
+-    ULONGLONG end;
++    ULONGLONG end = 0;
+     int i, ret;
+ 
+     current_tid = GetCurrentThreadId();
+@@ -910,15 +910,15 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
+         if (count == 1) single_wait = 1;
+     }
+ 
+-    NtQuerySystemTime( &now );
+     if (timeout)
+     {
+         if (timeout->QuadPart == TIMEOUT_INFINITE)
+             timeout = NULL;
+         else if (timeout->QuadPart > 0)
++        {
+             end = timeout->QuadPart;
+-        else
+-            end = now.QuadPart - timeout->QuadPart;
++            has_end = TRUE;
++        }
+     }
+ 
+     for (i = 0; i < count; i++)
+@@ -1016,6 +1016,14 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
+                 return STATUS_TIMEOUT;
+             }
+ 
++            if (timeout && !has_end)
++            {
++                LARGE_INTEGER now;
++                NtQuerySystemTime( &now );
++                end = now.QuadPart - timeout->QuadPart;
++                has_end = TRUE;
++            }
++
+             if (alert_obj && single_wait)
+                 ret = msync_wait_single( alert_obj, alert_obj_shm, timeout ? &end : NULL, current_tid );
+             else if (single_wait)
+@@ -1071,6 +1079,15 @@ tryagain:
+ 
+                     while (__atomic_load_n( &mutex->tid, __ATOMIC_SEQ_CST ))
+                     {
++                        if (timeout && !timeout->QuadPart)
++                            return STATUS_TIMEOUT;
++                        if (timeout && !has_end)
++                        {
++                            LARGE_INTEGER now;
++                            NtQuerySystemTime( &now );
++                            end = now.QuadPart - timeout->QuadPart;
++                            has_end = TRUE;
++                        }
+                         status = do_single_wait( objs[i], objs_shm[i], alert_obj, alert_obj_shm, timeout ? &end : NULL, current_tid );
+                         if (status != STATUS_PENDING)
+                             break;
+@@ -1083,6 +1100,15 @@ tryagain:
+ 
+                     while (!__atomic_load_n( &event->signaled, __ATOMIC_SEQ_CST ))
+                     {
++                        if (timeout && !timeout->QuadPart)
++                            return STATUS_TIMEOUT;
++                        if (timeout && !has_end)
++                        {
++                            LARGE_INTEGER now;
++                            NtQuerySystemTime( &now );
++                            end = now.QuadPart - timeout->QuadPart;
++                            has_end = TRUE;
++                        }
+                         status = do_single_wait( objs[i], objs_shm[i], alert_obj, alert_obj_shm, timeout ? &end : NULL, current_tid );
+                         if (status != STATUS_PENDING)
+                             break;

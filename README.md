@@ -1,6 +1,6 @@
 # win-stack
 
-> **Full Setup Guide & `.pkg` Installer:** See **[nvgpu-apple-kext/README.md](https://github.com/roman01la/nvgpu-apple-kext#readme)** for hardware, macOS/Recovery OS, firmware, and Windows gaming setup, or install **[`NVGPU-macOS-1.2.6-macOS15-arm64.pkg`](https://github.com/roman01la/nvgpu-installer/releases/latest)** directly for a zero-toolchain setup.
+> **Full Setup Guide & `.pkg` Installer:** See **[nvgpu-apple-kext/README.md](https://github.com/roman01la/nvgpu-apple-kext#readme)** for hardware, macOS/Recovery OS, firmware, and Windows gaming setup, or install **[`NVGPU-macOS-1.2.7-macOS15-arm64.pkg`](https://github.com/roman01la/nvgpu-installer/releases/latest)** directly for a zero-toolchain setup.
 
 Windows gaming, Wine/Sikarugir launcher scripts, `d3d12-vm-proxy`, `vk-arm64-thunk`, `hags-shim`, `nvngx`, and a Wine 11 builtin PE `nvcuda.dll` + macOS `x86_64` `nvcuda.so` CUDA shim for running DirectX 11/12, Vulkan, and CUDA workloads on an external **NVIDIA GeForce RTX 5070 (GB205)** eGPU over USB4/Thunderbolt on Apple Silicon macOS.
 
@@ -16,16 +16,15 @@ Part of the five-repo NVGPU stack:
 
 | Path | Description |
 | --- | --- |
-| `sikarugir-rtx5070` | Non-destructive launcher targeting an existing Sikarugir `Steam.app` prefix without modifying the app bundle. Auto-starts/reuses `nv-vm` and shuts it down cleanly via `SIGTERM`. |
-| `wine-rtx5070` | Minimal launcher for standalone Wine Staging (`prefix-rtx5070`). |
-| `rtx5070-env.sh`, `rtx5070_session.py` | Shared `nvidia-linux-d3d12` environment setup, automatic per-game shader cache selection, Wine override configuration, and clean GSP-halt session supervisor. |
-| `d3d12-vm-proxy/` | Wine 11 builtin PE `d3d12.dll` / `d3d12core.dll` + macOS `x86_64` `d3d12core.so` proxy forwarding D3D12 over lock-free `256 KiB` ping-pong shared-memory rings, super-batched `GfxDrawPack`/`CompDispPk`/`DescStream` packets, per-CL state elision, async PSO creation, zero-IPC `sem_pool`, and adaptive YCoCg Metal WSI to `nvidia-linux-icd`. |
+| `sikarugir-rtx5070` | Non-destructive launcher targeting an existing Sikarugir `Steam.app` prefix without modifying the app bundle. Auto-enables the `wine-cx26-opt` CrossOver 26 overlay, auto-starts/reuses `nv-vm`, and shuts it down cleanly via `SIGTERM`. |
+| `rtx5070-env.sh`, `rtx5070_session.py` | Shared `nvidia-linux-d3d12` environment setup (`WINEMSYNC=1`, `WINEMSYNC_QLIMIT=1024`, `VKD3D_CONFIG` defaults), automatic per-game shader cache selection, Wine override configuration, and clean GSP-halt session supervisor. |
+| `d3d12-vm-proxy/` | Wine 11 builtin PE `d3d12.dll` / `d3d12core.dll` + macOS `x86_64` `d3d12core.so` proxy forwarding D3D12 over lock-free `256 KiB` ping-pong shared-memory rings, super-batched `GfxDrawPack`/`CompDispPk`/`DescStream` packets, zero-copy `ZONE_DMA32` 4 KB page-stitched `Map` fallback, per-CL state elision, async PSO creation, zero-IPC `sem_pool`, and adaptive YCoCg Metal WSI to `nvidia-linux-icd`. |
 | `vk-arm64-thunk/` | Thin `x86_64` Vulkan ICD shim (`libvulkan_nouveau_thunk.dylib`) forwarding DXVK/Vulkan/surface creation calls to `nv-vm`, plus shared Metal presentation (`vk_thunk_metal.m` with MetalFX SpatialScaler + CAS), optional zero-RTX-cost overlay (`vk_thunk_hud.m`), and Mac-side optical-flow 2× frame generation (`vk_thunk_mac_fg.m`). |
-| `vkd3d-arm64-offload/` | Native `arm64` `vkd3d-shader`/`dxil-spirv` compiler dylib (`libvkd3d_shader_arm64.dylib`) loaded by `nv-vm`, plus the `vkd3d-proton-src` and `widl` trees used by `nvidia-linux-icd`. |
-| `hags-shim/` | Universal (`x86_64` + `arm64`) `DYLD_INSERT_LIBRARIES` shim exposing WDDM 2.7 HAGS caps (`D3DKMTQueryAdapterInfo`) for DLSS 4 Multi-Frame Generation, plus Rosetta 2 / Wine CPU scheduling optimizations (`swtch_pri(0)`-free progressive `NtYieldExecution` backoff, engine-agnostic Win32 → macOS P-core QoS worker promotion, and `ntdll` wait-hook deferred `SetThreadPriority` application). |
+| `vkd3d-arm64-offload/` | Hosts `build/tools/widl` plus the `build/vkd3d-proton-src` and `build/wine-widl-src` trees used by `nvidia-linux-icd` to cross-build guest ARM64 Linux `libvkd3d-proton.a`. |
+| `hags-shim/` | Universal (`x86_64` + `arm64`) `DYLD_INSERT_LIBRARIES` shim exposing WDDM 2.7/3.0 HAGS caps (`D3DKMTQueryAdapterInfo`) for DLSS 4 Multi-Frame Generation, plus Rosetta 2 / Wine CPU scheduling optimizations (`swtch_pri(0)`-free progressive `NtYieldExecution` backoff, engine-agnostic Win32 → macOS P-core QoS worker promotion, in-process `NtSetInformationThread` cache, and `win32u.so` `WindowFromPoint`/`ValidateRect` RPC cache). |
 | `nvngx/` | Open-source MIT NGX core loader (`nvngx.dll` / `_nvngx.dll`) with deterministic Authenticode PE signing (`sign_pe_authenticode.py` + `ngx_root.cer` root-store registration for `WinVerifyTrust` titles), powering DLSS 4 Super Resolution, Ray Reconstruction, and 2×–4× Multi-Frame Generation. |
 | `nvcuda-shim/` | Wine 11 builtin PE `nvcuda.dll` (`nvcuda=b`) + macOS `x86_64` `nvcuda.so` Unix-callout library linking `libnvgpu_compute.dylib`. |
-| `scripts/build-arm64-wineserver.sh` | Builds a native `arm64` `wineserver` for Wine Staging 11.23 with `WINESERVER_X86_64_CLIENTS=1`. |
+| `scripts/build-sikarugir-cx26-opt.sh`, `patches/wine-cx26-opt/` | Builds the non-destructive `wine-cx26-opt/` CrossOver 26 + Proton performance overlay for Sikarugir Wine 11.0 (native `arm64` `wineserver` with `LATENCY_QOS_TIER_0` Mach pump + `SetCursorPos` throttle, `WINEMSYNC_QLIMIT=1024`, zero-syscall MSync wakeups & lazy `NtQuerySystemTime`, user-space 1 GHz `RDTSC` QPC, 128 B `futex_queue` + zero-lock `SRWLOCK` wakes, per-thread heap magazine, Proton zero-RPC MSync IOCP polls / `.mrdata` exception directory table / 60s threadpool timeout, and `win32u`/`kernelbase` rawinput & TZ caches). |
 | `tests/` | Windows x64 test binaries (`dx11_rtx5070_test.c`, `dx12_rtx5070_test.c`, `cuda_rtx5070_test.c`), `run_dx.py`, and offline `test_launchers.py`. |
 
 ## Runtime Layout (`d3d12-vm-dlls/`, Not Committed)
@@ -47,7 +46,7 @@ Part of the five-repo NVGPU stack:
 ```bash
 make thunk && make install-d3d12-proxy
 make shim && make install-shim
-make hags ngx tests
+make hags ngx cx26-opt tests
 ```
 
 ## Verification

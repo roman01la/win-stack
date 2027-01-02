@@ -1,0 +1,226 @@
+diff --git a/dlls/ntdll/heap.c b/dlls/ntdll/heap.c
+index 78fa83d..3cd9950 100644
+--- a/dlls/ntdll/heap.c
++++ b/dlls/ntdll/heap.c
+@@ -136,6 +136,7 @@ C_ASSERT( sizeof(ARENA_LARGE) == offsetof(ARENA_LARGE, block) + sizeof(struct bl
+ C_ASSERT( sizeof(ARENA_LARGE) == 4 * BLOCK_ALIGN );
+ 
+ #define BLOCK_TYPE_USED        'u'
++#define BLOCK_TYPE_MAG         'm'
+ #define BLOCK_TYPE_DEAD        'D'
+ #define BLOCK_TYPE_FREE        'F'
+ #define BLOCK_TYPE_LARGE       'L'
+@@ -1251,7 +1252,7 @@ static BOOL validate_used_block( const struct heap *heap, const SUBHEAP *subheap
+ 
+     if ((ULONG_PTR)(block + 1) % BLOCK_ALIGN)
+         err = "invalid block BLOCK_ALIGN";
+-    else if (block_get_type( block ) != BLOCK_TYPE_USED && block_get_type( block ) != BLOCK_TYPE_DEAD)
++    else if (block_get_type( block ) != BLOCK_TYPE_USED && block_get_type( block ) != BLOCK_TYPE_DEAD && block_get_type( block ) != BLOCK_TYPE_MAG)
+         err = "invalid block header";
+     else if (expected_block_type && block_get_type( block ) != expected_block_type)
+         err = "invalid block type";
+@@ -1385,7 +1386,7 @@ static inline struct block *unsafe_block_from_ptr( struct heap *heap, ULONG flag
+         err = "invalid ptr alignment";
+     else if (block_get_type( block ) == BLOCK_TYPE_DEAD)
+         err = "delayed freed block";
+-    else if (block_get_type( block ) == BLOCK_TYPE_FREE)
++    else if (block_get_type( block ) == BLOCK_TYPE_FREE || block_get_type( block ) == BLOCK_TYPE_MAG)
+         err = "already freed block";
+     else if (block_get_flags( block ) & BLOCK_FLAG_LFH)
+     {
+@@ -1986,7 +1987,7 @@ static void bin_try_enable( struct heap *heap, struct bin *bin )
+     BOOL enable = FALSE;
+ 
+     if (bin == heap->bins && alloc > 0x10) enable = TRUE;
+-    else if (bin - heap->bins < 0x30 && alloc > 0x800) enable = TRUE;
++    else if (bin - heap->bins < 0x30 && alloc > 0x10) enable = TRUE;
+     else if (bin - heap->bins < 0x30 && alloc - freed > 0x10) enable = TRUE;
+     else if (alloc - freed > 0x400000 / block_size) enable = TRUE;
+     if (!enable) return;
+@@ -2023,10 +2024,144 @@ static void heap_thread_detach_bin_groups( struct heap *heap )
+     }
+ }
+ 
++#ifdef _WIN64
++#define HEAP_MAG_CLASSES 32
++#define HEAP_MAG_DEPTH   32
++#define HEAP_MAG_SLOTS   256
++#define HEAP_MAG_PROBES  4
++
++C_ASSERT( BLOCK_BIN_SIZE( HEAP_MAG_CLASSES - 1 ) == HEAP_MAG_CLASSES * BLOCK_ALIGN );
++
++struct __attribute__((aligned(128))) heap_tls_mag
++{
++    LONG owner_tid;
++    BYTE count[HEAP_MAG_CLASSES];
++    void *ptrs[HEAP_MAG_CLASSES][HEAP_MAG_DEPTH];
++};
++
++static struct heap_tls_mag g_heap_mags[HEAP_MAG_SLOTS];
++
++static FORCEINLINE struct heap_tls_mag *heap_get_mag( BOOL claim )
++{
++    DWORD tid = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
++    unsigned int base, p;
++    struct heap_tls_mag *mag;
++
++    if (__builtin_expect( !tid, 0 )) return NULL;
++    base = (tid >> 2) & (HEAP_MAG_SLOTS - 1);
++    mag = &g_heap_mags[base];
++    if (__builtin_expect( ReadNoFence( &mag->owner_tid ) == (LONG)tid, 1 ))
++        return mag;
++
++    for (p = 1; p < HEAP_MAG_PROBES; p++)
++    {
++        mag = &g_heap_mags[(base + p) & (HEAP_MAG_SLOTS - 1)];
++        if (ReadNoFence( &mag->owner_tid ) == (LONG)tid)
++            return mag;
++    }
++
++    if (claim)
++    {
++        for (p = 0; p < HEAP_MAG_PROBES; p++)
++        {
++            mag = &g_heap_mags[(base + p) & (HEAP_MAG_SLOTS - 1)];
++            if (!ReadNoFence( &mag->owner_tid ) &&
++                !InterlockedCompareExchange( &mag->owner_tid, (LONG)tid, 0 ))
++                return mag;
++        }
++    }
++
++    return NULL;
++}
++
++static FORCEINLINE void *heap_mag_alloc( ULONG heap_flags, SIZE_T block_size, SIZE_T size )
++{
++    struct heap_tls_mag *mag = heap_get_mag( FALSE );
++    SIZE_T cls = (block_size / BLOCK_ALIGN) - 1;
++    struct block *block;
++    void *ptr;
++
++    if (!mag || !mag->count[cls]) return NULL;
++
++    ptr = mag->ptrs[cls][--mag->count[cls]];
++    block = (struct block *)ptr - 1;
++    block_set_type( block, BLOCK_TYPE_USED );
++    block->tail_size = block_size - sizeof(*block) - size;
++    if (heap_flags & HEAP_ZERO_MEMORY)
++        memset( ptr, 0, ROUND_SIZE( size, sizeof(void *) - 1 ) );
++    valgrind_notify_alloc( ptr, size, heap_flags & HEAP_ZERO_MEMORY );
++    return ptr;
++}
++
++static FORCEINLINE BOOL heap_mag_free( struct heap *heap, ULONG heap_flags, struct block *block, void *ptr )
++{
++    SIZE_T block_size, cls;
++    struct heap_tls_mag *mag;
++
++    if (heap != process_heap || (heap_flags & ~HEAP_ZERO_MEMORY) || heap->pending_free)
++        return FALSE;
++    if (!(block_get_flags( block ) & BLOCK_FLAG_LFH))
++        return FALSE;
++
++    block_size = block_get_size( block );
++    if (block_size > HEAP_MAG_CLASSES * BLOCK_ALIGN)
++        return FALSE;
++
++    mag = heap_get_mag( TRUE );
++    if (!mag) return FALSE;
++
++    cls = (block_size / BLOCK_ALIGN) - 1;
++    if (__builtin_expect( mag->count[cls] == HEAP_MAG_DEPTH, 0 ))
++    {
++        unsigned int k;
++        for (k = 0; k < HEAP_MAG_DEPTH / 2; k++)
++        {
++            struct block *old_b = (struct block *)mag->ptrs[cls][k] - 1;
++            block_set_type( old_b, BLOCK_TYPE_USED );
++            heap_free_block_lfh( heap, 0, old_b );
++        }
++        memcpy( &mag->ptrs[cls][0], &mag->ptrs[cls][HEAP_MAG_DEPTH / 2],
++                (HEAP_MAG_DEPTH / 2) * sizeof(void *) );
++        mag->count[cls] = HEAP_MAG_DEPTH / 2;
++    }
++
++    block_set_type( block, BLOCK_TYPE_MAG );
++    mag->ptrs[cls][mag->count[cls]++] = ptr;
++    return TRUE;
++}
++
++static void heap_mag_drain_current_thread( BOOL release_slot )
++{
++    struct heap_tls_mag *mag;
++    unsigned int cls, k;
++
++    if (!process_heap || !(mag = heap_get_mag( FALSE ))) return;
++
++    for (cls = 0; cls < HEAP_MAG_CLASSES; cls++)
++    {
++        unsigned int n = mag->count[cls];
++        mag->count[cls] = 0;
++        for (k = 0; k < n; k++)
++        {
++            struct block *b = (struct block *)mag->ptrs[cls][k] - 1;
++            block_set_type( b, BLOCK_TYPE_USED );
++            heap_free_block_lfh( process_heap, 0, b );
++        }
++    }
++
++    if (release_slot)
++        WriteRelease( &mag->owner_tid, 0 );
++}
++#endif
++
+ void heap_thread_detach(void)
+ {
+     struct heap *heap;
+ 
++#ifdef _WIN64
++    heap_mag_drain_current_thread( TRUE );
++#endif
++
+     RtlEnterCriticalSection( &process_heap->cs );
+ 
+     LIST_FOR_EACH_ENTRY( heap, &process_heap->entry, struct heap, entry )
+@@ -2049,6 +2184,19 @@ void *WINAPI DECLSPEC_HOTPATCH RtlAllocateHeap( HANDLE handle, ULONG flags, SIZE
+     NTSTATUS status;
+ 
+     heap = unsafe_heap_from_handle( handle, flags, &heap_flags );
++#ifdef _WIN64
++    if (__builtin_expect( heap == process_heap && !(heap_flags & ~HEAP_ZERO_MEMORY) && !RUNNING_ON_VALGRIND &&
++                          size <= HEAP_MAG_CLASSES * BLOCK_ALIGN - sizeof(struct block), 1 ))
++    {
++        SIZE_T fast_bsize = size < BLOCK_ALIGN ? HEAP_MIN_BLOCK_SIZE : ROUND_SIZE( size + sizeof(struct block), BLOCK_ALIGN - 1 );
++        if (fast_bsize < HEAP_MIN_BLOCK_SIZE) fast_bsize = HEAP_MIN_BLOCK_SIZE;
++        if ((ptr = heap_mag_alloc( heap_flags, fast_bsize, size )))
++        {
++            TRACE( "handle %p, flags %#lx, size %#Ix, return %p, status 0 (mag).\n", handle, flags, size, ptr );
++            return ptr;
++        }
++    }
++#endif
+     if ((block_size = heap_get_block_size( heap, heap_flags, size )) == ~0U)
+         status = STATUS_NO_MEMORY;
+     else if (block_size >= HEAP_MIN_LARGE_BLOCK_SIZE)
+@@ -2097,6 +2245,10 @@ BOOLEAN WINAPI DECLSPEC_HOTPATCH RtlFreeHeap( HANDLE handle, ULONG flags, void *
+         status = STATUS_INVALID_PARAMETER;
+     else if (block_get_flags( block ) & BLOCK_FLAG_LARGE)
+         status = heap_free_large( heap, heap_flags, block );
++#ifdef _WIN64
++    else if (heap_mag_free( heap, heap_flags, block, ptr ))
++        status = STATUS_SUCCESS;
++#endif
+     else if (!(block = heap_delay_free( heap, heap_flags, block )))
+         status = STATUS_SUCCESS;
+     else if (!heap_free_block_lfh( heap, heap_flags, block ))
+@@ -2287,6 +2439,10 @@ void *WINAPI RtlReAllocateHeap( HANDLE handle, ULONG flags, void *ptr, SIZE_T si
+ ULONG WINAPI RtlCompactHeap( HANDLE handle, ULONG flags )
+ {
+     static BOOL reported;
++#ifdef _WIN64
++    if (handle == process_heap)
++        heap_mag_drain_current_thread( FALSE );
++#endif
+     if (!reported++) FIXME( "handle %p, flags %#lx stub!\n", handle, flags );
+     return 0;
+ }

@@ -1,0 +1,48 @@
+From 2d6b4a8529ce2d2e179f7f6011445936976eaca6 Mon Sep 17 00:00:00 2001
+From: Marc-Aurel Zent <mzent@codeweavers.com>
+Date: Fri, 11 Dec 2026 08:27:54 +0100
+Subject: [PATCH] ntdll: Relax spinlock barriers to Acquire/Release semantics.
+
+---
+ dlls/ntdll/sync.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+index 75dd233bc9..66ec055689 100644
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -848,27 +848,27 @@ static void spin_lock( LONG *lock )
+ {
+     unsigned int i;
+ 
+-    if (!InterlockedCompareExchange( lock, -1, 0 ))
++    if (!InterlockedCompareExchangeAcquire( lock, -1, 0 ))
+         return;
+ 
+     for (i = 0; i < 64; i++)
+     {
+         YieldProcessor();
+-        if (!ReadNoFence( lock ) && !InterlockedCompareExchange( lock, -1, 0 ))
++        if (!ReadNoFence( lock ) && !InterlockedCompareExchangeAcquire( lock, -1, 0 ))
+             return;
+     }
+ 
+     for (;;)
+     {
+         NtYieldExecution();
+-        if (!ReadNoFence( lock ) && !InterlockedCompareExchange( lock, -1, 0 ))
++        if (!ReadNoFence( lock ) && !InterlockedCompareExchangeAcquire( lock, -1, 0 ))
+             return;
+     }
+ }
+ 
+ static void spin_unlock( LONG *lock )
+ {
+-    InterlockedExchange( lock, 0 );
++    WriteRelease( lock, 0 );
+ }
+ 
+ static BOOL compare_addr( const void *addr, const void *cmp, SIZE_T size )
+-- 
+2.51.0
+

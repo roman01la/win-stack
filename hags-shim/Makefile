@@ -2,9 +2,13 @@ CC = xcrun clang
 CFLAGS = -arch x86_64 -arch arm64 -O2 -std=c11 -mmacosx-version-min=15.0 -Wall -Wextra -Werror
 BUILD = build
 
-.PHONY: all clean
+.PHONY: all check clean
 
 all: $(BUILD)/libwine_hags_shim.dylib
+
+check: all
+	lipo -archs $(BUILD)/libwine_hags_shim.dylib | grep -q "x86_64"
+	lipo -archs $(BUILD)/libwine_hags_shim.dylib | grep -q "arm64"
 
 $(BUILD):
 	mkdir -p $(BUILD)

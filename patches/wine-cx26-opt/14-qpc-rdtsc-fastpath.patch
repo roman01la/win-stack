@@ -1,0 +1,84 @@
+diff --git a/dlls/ntdll/time.c b/dlls/ntdll/time.c
+index 105a6cf..5c2102d 100644
+--- a/dlls/ntdll/time.c
++++ b/dlls/ntdll/time.c
+@@ -377,13 +377,79 @@ LONGLONG WINAPI RtlGetSystemTimePrecise( void )
+     return ret;
+ }
+ 
++#if defined(__x86_64__) && !defined(__arm64ec__)
++static LONG qpc_fast_state; /* 0 = uninit, 1 = calibrating/fallback, 2 = calibrated 1 GHz RDTSC */
++static LONGLONG qpc_bias_ns;
++
++static FORCEINLINE ULONGLONG qpc_read_rdtsc(void)
++{
++    ULONG lo, hi;
++    __asm__ __volatile__( "rdtsc" : "=a"(lo), "=d"(hi) );
++    return ((ULONGLONG)hi << 32) | lo;
++}
++
++static BOOL qpc_try_calibrate_rosetta_1ghz( LARGE_INTEGER *counter )
++{
++    LARGE_INTEGER c0, c1, freq;
++    ULONGLONG r0, r1, r2, r3, dt_r, dt_q_ns;
++
++    if (InterlockedCompareExchange( &qpc_fast_state, 1, 0 ) != 0)
++    {
++        NtQueryPerformanceCounter( counter, NULL );
++        return TRUE;
++    }
++
++    r0 = qpc_read_rdtsc();
++    NtQueryPerformanceCounter( &c0, &freq );
++    r1 = qpc_read_rdtsc();
++
++    if (freq.QuadPart == TICKSPERSEC && (r1 - r0) < 500000ULL)
++    {
++        while ((qpc_read_rdtsc() - r1) < 25000ULL)
++            __asm__ __volatile__( "pause" ::: "memory" );
++
++        r2 = qpc_read_rdtsc();
++        NtQueryPerformanceCounter( &c1, NULL );
++        r3 = qpc_read_rdtsc();
++
++        if (c1.QuadPart > c0.QuadPart && (r3 - r2) < 500000ULL)
++        {
++            dt_r = ((r2 + r3) >> 1) - ((r0 + r1) >> 1);
++            dt_q_ns = (ULONGLONG)(c1.QuadPart - c0.QuadPart) * 100ULL;
++
++            /* Verify invariant 1.000 GHz (1 ns/tick) RDTSC (Rosetta 2 CNTVCT_EL0 scaling) within +/-5%. */
++            if (dt_r * 20ULL >= dt_q_ns * 19ULL && dt_r * 20ULL <= dt_q_ns * 21ULL)
++            {
++                /* +99 - r2 guarantees (r + bias_ns)/100 >= c1.QuadPart for all r >= r3 >= r2. */
++                qpc_bias_ns = (LONGLONG)((ULONGLONG)c1.QuadPart * 100ULL + 99ULL - r2);
++                __atomic_store_n( &qpc_fast_state, 2, __ATOMIC_RELEASE );
++                counter->QuadPart = (LONGLONG)((qpc_read_rdtsc() + (ULONGLONG)qpc_bias_ns) / 100ULL);
++                return TRUE;
++            }
++        }
++    }
++
++    NtQueryPerformanceCounter( counter, NULL );
++    return TRUE;
++}
++#endif
++
+ /******************************************************************************
+  *  RtlQueryPerformanceCounter   [NTDLL.@]
+  */
+ BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter )
+ {
++#if defined(__x86_64__) && !defined(__arm64ec__)
++    if (__builtin_expect( __atomic_load_n( &qpc_fast_state, __ATOMIC_ACQUIRE ) == 2, 1 ))
++    {
++        counter->QuadPart = (LONGLONG)((qpc_read_rdtsc() + (ULONGLONG)qpc_bias_ns) / 100ULL);
++        return TRUE;
++    }
++    return qpc_try_calibrate_rosetta_1ghz( counter );
++#else
+     NtQueryPerformanceCounter( counter, NULL );
+     return TRUE;
++#endif
+ }
+ 
+ /******************************************************************************

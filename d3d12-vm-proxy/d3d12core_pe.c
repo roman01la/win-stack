@@ -873,6 +873,15 @@ struct px_desc_heap {
    uint64_t                   gpu_start;
 };
 
+struct px_stitched_subres {
+   struct px_stitched_subres *next;
+   uint32_t                   subres;
+   uint32_t                   _pad;
+   void                      *data_ptr;
+   uint64_t                   base_ptr;
+   uint64_t                   total_bytes;
+};
+
 struct px_resource {
    ID3D12Resource2       iface;
    LONG                  ref;
@@ -884,6 +893,11 @@ struct px_resource {
    uint64_t              gpu_va;
    uint64_t              map_gram_off;
    uint64_t              map_size;
+   void                 *stitched_ptr;
+   uint64_t              stitched_base;
+   uint64_t              stitched_bytes;
+   struct px_stitched_subres *stitched_extra;
+   SRWLOCK               stitch_lock;
    bool                  owned_by_sc;
    uint8_t               pool_kind;
    int8_t                pool_slab;
@@ -1474,10 +1488,28 @@ static HRESULT STDMETHODCALLTYPE res_QI(ID3D12Resource2 *This, REFIID riid, void
 static ULONG STDMETHODCALLTYPE res_AddRef(ID3D12Resource2 *This) { return (ULONG)InterlockedIncrement(&((struct px_resource *)This)->ref); }
 static void pool_quar_drain_locked(struct px_device *pd, bool force_all);
 
+static void vm_unstitch_gram(uint64_t base_ptr, uint64_t total_bytes) {
+   if (!base_ptr || !total_bytes || !g_unix_disp) return;
+   struct d3d12_uop_unstitch_gram_args ua = { base_ptr, total_bytes };
+   g_unix_disp(g_unix_handle, D3D12_UOP_UNSTITCH_GRAM, &ua);
+}
+
 static ULONG STDMETHODCALLTYPE res_Release(ID3D12Resource2 *This) {
    struct px_resource *o = (struct px_resource *)This;
    ULONG r = (ULONG)InterlockedDecrement(&o->ref);
    if (r == 0) {
+      if (o->stitched_base) {
+         vm_unstitch_gram(o->stitched_base, o->stitched_bytes);
+         o->stitched_base = 0;
+         o->stitched_bytes = 0;
+         o->stitched_ptr = NULL;
+      }
+      while (o->stitched_extra) {
+         struct px_stitched_subres *n = o->stitched_extra;
+         o->stitched_extra = n->next;
+         vm_unstitch_gram(n->base_ptr, n->total_bytes);
+         free(n);
+      }
       priv_data_cleanup(o);
       if (!o->owned_by_sc) {
          if (is_multiring()) vm_release_guest_obj_wait(o->remote, 0, 0x7FFFU);
@@ -1514,9 +1546,27 @@ static HRESULT STDMETHODCALLTYPE res_GetDevice(ID3D12Resource2 *This, REFIID rii
 static HRESULT STDMETHODCALLTYPE res_Map(ID3D12Resource2 *This, UINT subres, const D3D12_RANGE *pReadRange, void **ppData) {
    struct px_resource *o = (struct px_resource *)This;
    if (!g_ram_base) return E_FAIL;
-   if (subres == 0 && o->map_gram_off != UINT64_MAX && o->map_gram_off < g_ram_size) {
-      if (ppData) *ppData = g_ram_base + o->map_gram_off;
-      return S_OK;
+   if (subres == 0) {
+      if (o->map_gram_off != UINT64_MAX && o->map_gram_off < g_ram_size) {
+         if (ppData) *ppData = g_ram_base + o->map_gram_off;
+         return S_OK;
+      }
+      void *sp = __atomic_load_n(&o->stitched_ptr, __ATOMIC_ACQUIRE);
+      if (sp) {
+         if (ppData) *ppData = sp;
+         return S_OK;
+      }
+   } else if (__atomic_load_n(&o->stitched_extra, __ATOMIC_ACQUIRE) != NULL) {
+      AcquireSRWLockShared(&o->stitch_lock);
+      for (struct px_stitched_subres *n = o->stitched_extra; n; n = n->next) {
+         if (n->subres == subres) {
+            void *dp = n->data_ptr;
+            ReleaseSRWLockShared(&o->stitch_lock);
+            if (ppData) *ppData = dp;
+            return S_OK;
+         }
+      }
+      ReleaseSRWLockShared(&o->stitch_lock);
    }
    struct d3d12_w_res_map_req rq;
    memset(&rq, 0, sizeof(rq));
@@ -1524,13 +1574,83 @@ static HRESULT STDMETHODCALLTYPE res_Map(ID3D12Resource2 *This, UINT subres, con
    rq.res_handle = o->remote;
    rq.subresource = subres;
    if (pReadRange) { rq.has_read_range = 1; rq.read_begin = pReadRange->Begin; rq.read_end = pReadRange->End; }
-   struct d3d12_w_res_map_resp rp;
+   struct d3d12_w_res_map_resp rp_inline;
+   void *heap_resp = NULL;
    uint32_t rlen = 0;
-   HRESULT hr = vm_rpc(D3D12_OP_RES_MAP, &rq, sizeof(rq), &rp, sizeof(rp), NULL, &rlen);
-   if (FAILED(hr) || rlen < sizeof(rp) || rp.gram_off >= g_ram_size) return FAILED(hr) ? hr : E_FAIL;
-   if (subres == 0) { o->map_gram_off = rp.gram_off; o->map_size = rp.size; }
-   if (ppData) *ppData = g_ram_base + rp.gram_off;
-   return S_OK;
+   HRESULT hr = vm_rpc(D3D12_OP_RES_MAP, &rq, sizeof(rq), &rp_inline, sizeof(rp_inline), &heap_resp, &rlen);
+   if (FAILED(hr) || rlen < sizeof(struct d3d12_w_res_map_resp)) {
+      if (heap_resp) vm_free_resp(heap_resp);
+      return FAILED(hr) ? hr : E_FAIL;
+   }
+   const uint8_t *rbuf = heap_resp ? (const uint8_t *)heap_resp : (const uint8_t *)&rp_inline;
+   struct d3d12_w_res_map_resp rp;
+   memcpy(&rp, rbuf, sizeof(rp));
+   if (rp.gram_off < g_ram_size) {
+      if (heap_resp) vm_free_resp(heap_resp);
+      if (subres == 0) { o->map_gram_off = rp.gram_off; o->map_size = rp.size; }
+      if (ppData) *ppData = g_ram_base + rp.gram_off;
+      return S_OK;
+   }
+   if (rp.gram_off == D3D12_GRAM_STITCHED_SENTINEL &&
+       rlen >= sizeof(rp) + 8U) {
+      uint32_t page_sub_off = 0, num_extents = 0;
+      memcpy(&page_sub_off, rbuf + sizeof(rp), 4U);
+      memcpy(&num_extents, rbuf + sizeof(rp) + 4U, 4U);
+      if (num_extents > 0 &&
+          rlen >= sizeof(rp) + 8U + (size_t)num_extents * sizeof(struct d3d12_gram_page_extent)) {
+         struct d3d12_uop_stitch_gram_args sa;
+         memset(&sa, 0, sizeof(sa));
+         sa.extents_ptr = (uint64_t)(uintptr_t)(rbuf + sizeof(rp) + 8U);
+         sa.num_extents = num_extents;
+         sa.page_sub_off = page_sub_off;
+         NTSTATUS st = g_unix_disp(g_unix_handle, D3D12_UOP_STITCH_GRAM, &sa);
+         if (heap_resp) vm_free_resp(heap_resp);
+         if (st != 0 || sa.status != 0 || !sa.out_data_ptr) return E_OUTOFMEMORY;
+         void *mapped = (void *)(uintptr_t)sa.out_data_ptr;
+         AcquireSRWLockExclusive(&o->stitch_lock);
+         if (subres == 0) {
+            if (!o->stitched_ptr) {
+               o->stitched_base = sa.out_base_ptr;
+               o->stitched_bytes = sa.out_total_bytes;
+               o->map_size = rp.size;
+               __atomic_store_n(&o->stitched_ptr, mapped, __ATOMIC_RELEASE);
+               ReleaseSRWLockExclusive(&o->stitch_lock);
+            } else {
+               mapped = o->stitched_ptr;
+               ReleaseSRWLockExclusive(&o->stitch_lock);
+               vm_unstitch_gram(sa.out_base_ptr, sa.out_total_bytes);
+            }
+         } else {
+            struct px_stitched_subres *found = NULL;
+            for (struct px_stitched_subres *n = o->stitched_extra; n; n = n->next) {
+               if (n->subres == subres) { found = n; break; }
+            }
+            if (found) {
+               mapped = found->data_ptr;
+               ReleaseSRWLockExclusive(&o->stitch_lock);
+               vm_unstitch_gram(sa.out_base_ptr, sa.out_total_bytes);
+            } else {
+               struct px_stitched_subres *n = (struct px_stitched_subres *)calloc(1, sizeof(*n));
+               if (!n) {
+                  ReleaseSRWLockExclusive(&o->stitch_lock);
+                  vm_unstitch_gram(sa.out_base_ptr, sa.out_total_bytes);
+                  return E_OUTOFMEMORY;
+               }
+               n->subres = subres;
+               n->data_ptr = mapped;
+               n->base_ptr = sa.out_base_ptr;
+               n->total_bytes = sa.out_total_bytes;
+               n->next = o->stitched_extra;
+               __atomic_store_n(&o->stitched_extra, n, __ATOMIC_RELEASE);
+               ReleaseSRWLockExclusive(&o->stitch_lock);
+            }
+         }
+         if (ppData) *ppData = mapped;
+         return S_OK;
+      }
+   }
+   if (heap_resp) vm_free_resp(heap_resp);
+   return E_FAIL;
 }
 static void STDMETHODCALLTYPE res_Unmap(ID3D12Resource2 *This, UINT subres, const D3D12_RANGE *pWrittenRange) {
    (void)This; (void)subres; (void)pWrittenRange;

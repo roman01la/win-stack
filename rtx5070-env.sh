@@ -1,4 +1,4 @@
-# Shared by sikarugir-rtx5070 and wine-rtx5070.
+# Shared environment setup for sikarugir-rtx5070.
 NVGPU_ROOT="${NVGPU_ROOT:-$WIN_STACK/../nvgpu-apple-kext}"
 
 # Sole supported backend: nvidia-linux-d3d12
@@ -71,7 +71,9 @@ fi
 
 export ROSETTA_ADVERTISE_AVX=1
 export WINEMSYNC="${WINEMSYNC:-1}"
+export WINEMSYNC_QLIMIT="${WINEMSYNC_QLIMIT:-1024}"
 
+export WINESERVER="${WINESERVER:-$WINESERVER_BIN}"
 export WINESERVER_BIN
 export NV_VM_BIN NV_VM_KERNEL NV_VM_DTB NV_VM_INITRD NV_VM_LOG
 exec python3 "$WIN_STACK/rtx5070_session.py" "$WINE_BIN" "$@"

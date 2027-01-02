@@ -1,0 +1,31 @@
+From 4f2bb5695b116c248d807f7653c34c3b888e3d2c Mon Sep 17 00:00:00 2001
+From: Marc-Aurel Zent <mzent@codeweavers.com>
+Date: Tue, 21 Apr 2026 12:51:25 +0200
+Subject: [PATCH] ntdll: Improve futex queue selection to reduce collisions.
+
+---
+ dlls/ntdll/sync.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+index 0fb0f1c981..75dd233bc9 100644
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -836,9 +836,12 @@ static struct futex_queue futex_queues[1024];
+ 
+ static struct futex_queue *get_futex_queue( const void *addr )
+ {
+-    ULONG_PTR val = (ULONG_PTR)addr;
++    ULONG_PTR val = (ULONG_PTR)addr >> 4;
+ 
+-    return &futex_queues[(val >> 4) % ARRAY_SIZE(futex_queues)];
++    /* Mix the bits a bit to avoid collisions on low bits. */
++    val ^= val >> 11;
++    val ^= val >> 22;
++    return &futex_queues[val % ARRAY_SIZE(futex_queues)];
+ }
+ 
+ static void spin_lock( LONG *lock )
+-- 
+2.51.0
+

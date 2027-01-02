@@ -1,14 +1,14 @@
 BUILD := build
 
-.PHONY: all vkd3d clean
+.PHONY: all widl clean
 
-all: vkd3d
+all: widl
 
-vkd3d:
+widl:
 	chmod +x build-vkd3d-proton.sh
 	./build-vkd3d-proton.sh
 
 # Preserve build/vkd3d-proton-src, build/wine-widl-src, and build/tools/widl
 # because nvidia-linux-icd builds guest vkd3d-proton from those trees.
 clean:
-	rm -rf $(BUILD)/host-obj $(BUILD)/libvkd3d_shader_arm64.dylib $(BUILD)/compile_jobs.txt
+	rm -rf $(BUILD)/widl-gen $(BUILD)/idl-gen

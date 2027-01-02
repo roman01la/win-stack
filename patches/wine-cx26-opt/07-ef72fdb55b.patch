@@ -1,0 +1,42 @@
+From ef72fdb55b9274f61ba42d3c4e7a6981179bd455 Mon Sep 17 00:00:00 2001
+From: millia ampora <198710911+dappermint@users.noreply.github.com>
+Date: Fri, 21 Aug 2026 18:41:06 +0400
+Subject: [PATCH] ntdll: skip the exchange when setting an already-signalled
+ msync event
+
+SetEvent on an event that is already set changes nothing and wakes nobody, but
+the unconditional exchange still takes the cache line exclusive. a thread that
+signals in a loop, which is what a producer feeding a worker pool looks like,
+then holds the line against every waiter trying to take the event.
+
+read first and return when it is already set. the exchange still runs for the
+0 to 1 transition, which is the only case that has to be atomic against another
+signaller.
+---
+ dlls/ntdll/unix/msync.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/dlls/ntdll/unix/msync.c b/dlls/ntdll/unix/msync.c
+index 2270eb3410..bb51c8fc18 100644
+--- a/dlls/ntdll/unix/msync.c
++++ b/dlls/ntdll/unix/msync.c
+@@ -762,6 +762,16 @@ NTSTATUS msync_set_event_obj( int obj, LONG *prev_state )
+     struct event *event = get_shm( obj );
+     LONG current;
+ 
++    /* Read before the exchange. Setting an event that is already set changes
++     * nothing and wakes nobody, but the exchange still takes the line
++     * exclusive, and a thread that signals in a loop then holds it against
++     * every waiter trying to take the event. */
++    if (__atomic_load_n( &event->signaled, __ATOMIC_ACQUIRE ))
++    {
++        if (prev_state) *prev_state = 1;
++        return STATUS_SUCCESS;
++    }
++
+     if (!(current = __atomic_exchange_n( &event->signaled, 1, __ATOMIC_SEQ_CST )))
+         signal_all( (void *)event, obj );
+ 
+-- 
+2.51.0
+

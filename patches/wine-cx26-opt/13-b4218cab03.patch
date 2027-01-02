@@ -1,0 +1,43 @@
+From b4218cab0375560ccbd35520a5eedffa49f13af7 Mon Sep 17 00:00:00 2001
+From: Marc-Aurel Zent <mzent@codeweavers.com>
+Date: Fri, 11 Dec 2026 08:58:30 +0100
+Subject: [PATCH] ntdll: Use an ARM-optimized yield for spinlocks.
+
+---
+ dlls/ntdll/sync.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+index 66ec055689..34d620dad6 100644
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -844,6 +844,17 @@ static struct futex_queue *get_futex_queue( const void *addr )
+     return &futex_queues[val % ARRAY_SIZE(futex_queues)];
+ }
+ 
++static FORCEINLINE void yield_processor(void)
++{
++#if defined(__arm__) || defined(__aarch64__) || defined(__arm64ec__)
++    __asm__ __volatile__( "isb" : : : "memory" );
++#elif defined(__i386__) || defined(__x86_64__)
++    __asm__ __volatile__( "rep; nop" : : : "memory" );
++#else
++    __asm__ __volatile__( "" : : : "memory" );
++#endif
++}
++
+ static void spin_lock( LONG *lock )
+ {
+     unsigned int i;
+@@ -853,7 +864,7 @@ static void spin_lock( LONG *lock )
+ 
+     for (i = 0; i < 64; i++)
+     {
+-        YieldProcessor();
++        yield_processor();
+         if (!ReadNoFence( lock ) && !InterlockedCompareExchangeAcquire( lock, -1, 0 ))
+             return;
+     }
+-- 
+2.51.0
+

@@ -1,0 +1,259 @@
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+index 13a5018..7618177 100644
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -46,6 +46,9 @@ static const char *debugstr_timeout( const LARGE_INTEGER *timeout )
+     return wine_dbgstr_longlong( timeout->QuadPart );
+ }
+ 
++static void futex_wake_all_post_rmw( const void *addr );
++static void futex_wake_single_post_rmw( const void *addr );
++
+ /******************************************************************
+  *              RtlRunOnceInitialize (NTDLL.@)
+  */
+@@ -338,7 +341,7 @@ NTSTATUS WINAPI RtlpUnWaitCriticalSection( RTL_CRITICAL_SECTION *crit )
+     {
+         LONG *lock = (LONG *)&crit->LockSemaphore;
+         InterlockedExchange( lock, 1 );
+-        RtlWakeAddressSingle( lock );
++        futex_wake_single_post_rmw( lock );
+         ret = STATUS_SUCCESS;
+     }
+     if (ret) RtlRaiseStatus( ret );
+@@ -514,8 +517,12 @@ void WINAPI RtlInitializeSRWLock( RTL_SRWLOCK *lock )
+  */
+ void WINAPI RtlAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
+ {
++    static const union { struct srw_lock s; LONG l; } locked_excl = {{ 1, 1 }};
+     union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
+ 
++    if (!ReadNoFence( u.l ) && !InterlockedCompareExchange( u.l, locked_excl.l, 0 ))
++        return;
++
+     InterlockedExchangeAdd16( &u.s->exclusive_waiters, 2 );
+ 
+     for (;;)
+@@ -591,9 +598,17 @@ void WINAPI RtlAcquireSRWLockShared( RTL_SRWLOCK *lock )
+  */
+ void WINAPI RtlReleaseSRWLockExclusive( RTL_SRWLOCK *lock )
+ {
++    static const union { struct srw_lock s; LONG l; } locked_excl = {{ 1, 1 }};
+     union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
+     union { struct srw_lock s; LONG l; } old, new;
+ 
++    if (ReadNoFence( u.l ) == locked_excl.l &&
++        InterlockedCompareExchange( u.l, 0, locked_excl.l ) == locked_excl.l)
++    {
++        futex_wake_all_post_rmw( u.s );
++        return;
++    }
++
+     do
+     {
+         old.s = *u.s;
+@@ -606,9 +621,9 @@ void WINAPI RtlReleaseSRWLockExclusive( RTL_SRWLOCK *lock )
+     } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
+ 
+     if (new.s.exclusive_waiters)
+-        RtlWakeAddressSingle( &u.s->owners );
++        futex_wake_single_post_rmw( &u.s->owners );
+     else
+-        RtlWakeAddressAll( u.s );
++        futex_wake_all_post_rmw( u.s );
+ }
+ 
+ /***********************************************************************
+@@ -631,7 +646,7 @@ void WINAPI RtlReleaseSRWLockShared( RTL_SRWLOCK *lock )
+     } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
+ 
+     if (!new.s.owners)
+-        RtlWakeAddressSingle( &u.s->owners );
++        futex_wake_single_post_rmw( &u.s->owners );
+ }
+ 
+ /***********************************************************************
+@@ -732,7 +747,7 @@ void WINAPI RtlInitializeConditionVariable( RTL_CONDITION_VARIABLE *variable )
+ void WINAPI RtlWakeConditionVariable( RTL_CONDITION_VARIABLE *variable )
+ {
+     InterlockedIncrement( (LONG *)&variable->Ptr );
+-    RtlWakeAddressSingle( variable );
++    futex_wake_single_post_rmw( variable );
+ }
+ 
+ /***********************************************************************
+@@ -743,7 +758,7 @@ void WINAPI RtlWakeConditionVariable( RTL_CONDITION_VARIABLE *variable )
+ void WINAPI RtlWakeAllConditionVariable( RTL_CONDITION_VARIABLE *variable )
+ {
+     InterlockedIncrement( (LONG *)&variable->Ptr );
+-    RtlWakeAddressAll( variable );
++    futex_wake_all_post_rmw( variable );
+ }
+ 
+ /***********************************************************************
+@@ -830,12 +845,15 @@ struct futex_entry
+     DWORD tid;
+ };
+ 
+-struct futex_queue
++struct __attribute__((aligned(128))) futex_queue
+ {
+     struct list queue;
+     LONG lock;
++    LONG waiters;
+ };
+ 
++C_ASSERT( sizeof(struct futex_queue) == 128 );
++
+ static struct futex_queue futex_queues[1024];
+ 
+ static struct futex_queue *get_futex_queue( const void *addr )
+@@ -903,6 +921,17 @@ static BOOL compare_addr( const void *addr, const void *cmp, SIZE_T size )
+     return FALSE;
+ }
+ 
++static FORCEINLINE void futex_drain_store_buffer(void)
++{
++#if defined(__x86_64__) && !defined(__arm64ec__)
++    __asm__ __volatile__( "lock; orl $0, (%%rsp)" : : : "memory", "cc" );
++#elif defined(__i386__)
++    __asm__ __volatile__( "lock; orl $0, (%%esp)" : : : "memory", "cc" );
++#else
++    MemoryBarrier();
++#endif
++}
++
+ /***********************************************************************
+  *           RtlWaitOnAddress   (NTDLL.@)
+  */
+@@ -923,10 +952,15 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
+ 
+     spin_lock( &queue->lock );
+ 
++    /* Publish waiter count with SEQ_CST RMW before compare_addr so lock-free
++     * empty-queue checks in futex_wake_*_post_rmw cannot miss a concurrent waiter. */
++    InterlockedIncrement( &queue->waiters );
++
+     /* Do the comparison inside of the spinlock, to reduce spurious wakeups. */
+ 
+     if (!compare_addr( addr, cmp, size ))
+     {
++        WriteRelease( &queue->waiters, queue->waiters - 1 );
+         spin_unlock( &queue->lock );
+         return STATUS_SUCCESS;
+     }
+@@ -944,7 +978,10 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
+     {
+         spin_lock( &queue->lock );
+         if (entry.addr)
++        {
+             list_remove( &entry.entry );
++            WriteRelease( &queue->waiters, queue->waiters - 1 );
++        }
+         spin_unlock( &queue->lock );
+     }
+ 
+@@ -954,19 +991,17 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
+     return ret;
+ }
+ 
+-/***********************************************************************
+- *           RtlWakeAddressAll    (NTDLL.@)
+- */
+-void WINAPI RtlWakeAddressAll( const void *addr )
++static void futex_wake_all_post_rmw( const void *addr )
+ {
+-    struct futex_queue *queue = get_futex_queue( addr );
++    struct futex_queue *queue;
+     struct futex_entry *entry, *next;
+-    unsigned int count = 0;
++    unsigned int count = 0, total_removed = 0;
+     HANDLE tids[256];
+ 
+-    TRACE("%p\n", addr);
+-
+     if (!addr) return;
++    queue = get_futex_queue( addr );
++    if (__builtin_expect( !ReadAcquire( &queue->waiters ), 1 ))
++        return;
+ 
+     spin_lock( &queue->lock );
+ 
+@@ -979,6 +1014,7 @@ void WINAPI RtlWakeAddressAll( const void *addr )
+         {
+             entry->addr = NULL;
+             list_remove( &entry->entry );
++            total_removed++;
+             if (count == ARRAY_SIZE(tids))
+             {
+                 NtAlertMultipleThreadByThreadId( tids, count, NULL, NULL );
+@@ -988,6 +1024,9 @@ void WINAPI RtlWakeAddressAll( const void *addr )
+         }
+     }
+ 
++    if (total_removed)
++        WriteRelease( &queue->waiters, queue->waiters - total_removed );
++
+     /* Try not to make a system call while holding a spinlock (even if that can be responsible for spurious wake
+      * up scenario). */
+     spin_unlock( &queue->lock );
+@@ -996,17 +1035,27 @@ void WINAPI RtlWakeAddressAll( const void *addr )
+ }
+ 
+ /***********************************************************************
+- *           RtlWakeAddressSingle (NTDLL.@)
++ *           RtlWakeAddressAll    (NTDLL.@)
+  */
+-void WINAPI RtlWakeAddressSingle( const void *addr )
++void WINAPI RtlWakeAddressAll( const void *addr )
+ {
+-    struct futex_queue *queue = get_futex_queue( addr );
++    TRACE("%p\n", addr);
++
++    if (!addr) return;
++    futex_drain_store_buffer();
++    futex_wake_all_post_rmw( addr );
++}
++
++static void futex_wake_single_post_rmw( const void *addr )
++{
++    struct futex_queue *queue;
+     struct futex_entry *entry;
+     DWORD tid = 0;
+ 
+-    TRACE("%p\n", addr);
+-
+     if (!addr) return;
++    queue = get_futex_queue( addr );
++    if (__builtin_expect( !ReadAcquire( &queue->waiters ), 1 ))
++        return;
+ 
+     spin_lock( &queue->lock );
+ 
+@@ -1026,6 +1075,7 @@ void WINAPI RtlWakeAddressSingle( const void *addr )
+              * calls must wake at least two waiters if they exist. */
+             entry->addr = NULL;
+             list_remove( &entry->entry );
++            WriteRelease( &queue->waiters, queue->waiters - 1 );
+             break;
+         }
+     }
+@@ -1035,6 +1085,18 @@ void WINAPI RtlWakeAddressSingle( const void *addr )
+     if (tid) NtAlertThreadByThreadId( (HANDLE)(DWORD_PTR)tid );
+ }
+ 
++/***********************************************************************
++ *           RtlWakeAddressSingle (NTDLL.@)
++ */
++void WINAPI RtlWakeAddressSingle( const void *addr )
++{
++    TRACE("%p\n", addr);
++
++    if (!addr) return;
++    futex_drain_store_buffer();
++    futex_wake_single_post_rmw( addr );
++}
++
+ /*************************************************************************
+  *           RtlInitializeSListHead (NTDLL.@)
+  */

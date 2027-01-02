@@ -1,7 +1,7 @@
 VULKAN_INC ?= /opt/homebrew/include
 VULKAN_LIB ?= $(if $(wildcard Vulkan-Loader/build-universal/loader/libvulkan.dylib),Vulkan-Loader/build-universal/loader,/usr/local/lib)
 
-.PHONY: all shim install-shim thunk d3d12-proxy install-d3d12-proxy hags ngx vkd3d-offload tests check-offline clean
+.PHONY: all shim install-shim thunk d3d12-proxy install-d3d12-proxy hags ngx cx26-opt widl tests check-offline clean
 
 all: shim thunk d3d12-proxy hags ngx tests
 
@@ -26,7 +26,10 @@ hags:
 ngx:
 	$(MAKE) -C nvngx all
 
-vkd3d-offload:
+cx26-opt:
+	./scripts/build-sikarugir-cx26-opt.sh
+
+widl:
 	$(MAKE) -C vkd3d-arm64-offload all
 
 tests:

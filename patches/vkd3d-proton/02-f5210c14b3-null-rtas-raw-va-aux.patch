@@ -1,0 +1,25 @@
+From f5210c14b390d2d8000f5d234a3e4d97b3e6d415 Mon Sep 17 00:00:00 2001
+From: Gavin Drucker <gavin.drucker@gmail.com>
+Date: Wed, 16 Dec 2026 08:11:08 -0600
+Subject: [PATCH] vkd3d: Store substituted null RTAS VA in raw_va_aux_buffer
+
+vkd3d_create_buffer_srv() substitutes vkd3d_get_null_rtas_va(device) into
+the local variable va when Location is 0, but still wrote the raw
+desc->RaytracingAccelerationStructure.Location into raw_va_aux_buffer.
+---
+ libs/vkd3d/resource.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index a045c2813b..65073d89a0 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -6630,7 +6630,7 @@ static void vkd3d_create_buffer_srv(vkd3d_cpu_descriptor_va_t desc_va,
+             /* We implement this as a raw VA in the aux buffer. */
+             VkDeviceAddress *raw_addresses = d.heap->raw_va_aux_buffer.host_ptr;
+             uint32_t descriptor_index = d.offset;
+-            raw_addresses[descriptor_index] = desc->RaytracingAccelerationStructure.Location;
++            raw_addresses[descriptor_index] = va;
+             d.view->info.buffer.flags = VKD3D_DESCRIPTOR_FLAG_RAW_VA_AUX_BUFFER |
+                     VKD3D_DESCRIPTOR_FLAG_NON_NULL;
+             d.types->set_info_mask = 0;

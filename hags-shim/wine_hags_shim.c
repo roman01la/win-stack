@@ -1,6 +1,6 @@
 /*
  * wine_hags_shim.c — Clean macOS DYLD_INSERT_LIBRARIES shim for Wine's
- * ntdll.so and win32u.so (plus wineserver P-core QoS promotion).
+ * ntdll.so and win32u.so.
  *
  * Leaves Sikarugir's bundled Wine files untouched on disk. Hooks only writable
  * __DATA / __DATA_CONST function-pointer slots via a dyld-lock-safe Mach-O
@@ -15,7 +15,7 @@
  *      plus promotes unconfigured game worker threads to QOS_CLASS_USER_INITIATED.
  *   2. In-process NtSetInformationThread / NtQueryInformationThread
  *      (RTX5070_INPROC_PRIO, default 1):
- *      Eliminates single-threaded Rosetta wineserver RPC storms for
+ *      Eliminates cross-process wineserver RPC storms for
  *      ThreadPriority / ThreadBasePriority / ThreadPriorityBoost and maps
  *      Win32 priorities onto Apple Silicon P-core / E-core QoS classes
  *      (using QOS_CLASS_UTILITY rather than QOS_CLASS_BACKGROUND to avoid
@@ -25,7 +25,6 @@
  *      layout epoch, and 2-4 ms TTL) and elides redundant full-window
  *      NtUserValidateRect / NtUserRedrawWindow(RDW_VALIDATE) server calls.
  *   4. Process QoS placement:
- *      wineserver -> QOS_CLASS_USER_INTERACTIVE + setpriority(-5)
  *      Game main thread -> QOS_CLASS_USER_INTERACTIVE
  *      steamwebhelper.exe -> QOS_CLASS_UTILITY
  *
@@ -116,7 +115,6 @@ static bool g_opt_inproc_prio = true;
 static bool g_opt_win32u_cache = true;
 static bool g_hags_log = false;
 static bool g_cpu_log = false;
-static bool g_is_wineserver = false;
 static long g_page_sz = 4096;
 
 static bool env_enabled_default_on(const char *name) {
@@ -1234,7 +1232,7 @@ static void classify_wine_client(void) {
 
 __attribute__((destructor))
 static void wine_shim_fini(void) {
-   if (!g_is_wineserver && g_cpu_log && g_is_game_process) {
+   if (g_cpu_log && g_is_game_process) {
       shim_log_counters("exit");
    }
 }
@@ -1373,21 +1371,12 @@ static void wine_shim_init(void) {
    long ps = sysconf(_SC_PAGESIZE);
    if (ps > 0) g_page_sz = ps;
 
-   if (g_raw_cpu_opt) {
+   {
       char exe_buf[1024];
       uint32_t exe_sz = (uint32_t)sizeof(exe_buf);
-      if (_NSGetExecutablePath(exe_buf, &exe_sz) == 0) {
-         const char *base = path_basename_any(exe_buf);
-         if (strcmp(base, "wineserver") == 0) {
-            g_is_wineserver = true;
-            int qrc = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-            int prc = setpriority(PRIO_PROCESS, 0, -5);
-            if (g_cpu_log) {
-               fprintf(stderr, "[cpu-shim] pid=%d wineserver promoted to QOS_CLASS_USER_INTERACTIVE (qrc=%d) nice=-5 (prc=%d)\n",
-                       (int)getpid(), qrc, prc);
-            }
-            return;
-         }
+      if (_NSGetExecutablePath(exe_buf, &exe_sz) == 0 &&
+          strcmp(path_basename_any(exe_buf), "wineserver") == 0) {
+         return;
       }
    }
 

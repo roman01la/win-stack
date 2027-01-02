@@ -1,0 +1,98 @@
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index f20e42a..af85aa6 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -1187,6 +1187,7 @@
+ @ stdcall TpReleaseWork(ptr)
+ @ stdcall TpSetPoolMaxThreads(ptr long)
+ @ stdcall TpSetPoolMinThreads(ptr long)
++@ stdcall TpSetPoolWorkerThreadIdleTimeout( ptr int64 )
+ @ stdcall TpSetPoolStackInformation(ptr ptr)
+ @ stdcall TpSetTimer(ptr ptr long long)
+ @ stdcall TpSetWait(ptr long ptr)
+diff --git a/dlls/ntdll/threadpool.c b/dlls/ntdll/threadpool.c
+index 4f707bd..5bb4751 100644
+--- a/dlls/ntdll/threadpool.c
++++ b/dlls/ntdll/threadpool.c
+@@ -96,7 +96,7 @@ struct timer_queue
+  * Object-oriented thread pooling API
+  */
+ 
+-#define THREADPOOL_WORKER_TIMEOUT 5000
++#define THREADPOOL_WORKER_TIMEOUT 60000
+ #define MAXIMUM_WAITQUEUE_OBJECTS (MAXIMUM_WAIT_OBJECTS - 1)
+ 
+ /* internal threadpool representation */
+@@ -116,6 +116,7 @@ struct threadpool
+     int                     num_busy_workers;
+     HANDLE                  compl_port;
+     TP_POOL_STACK_INFORMATION stack_info;
++    ULONGLONG timeout;
+ };
+ 
+ enum threadpool_objtype
+@@ -1604,10 +1605,13 @@ static void CALLBACK ioqueue_thread_proc( void *param )
+ 
+         if (!ioqueue.objcount)
+         {
++            LARGE_INTEGER timeout;
+             /* All I/O objects have been destroyed; if no new objects are
+              * created within some amount of time, then we can shutdown this
+              * thread. */
+-            LARGE_INTEGER timeout = {.QuadPart = (ULONGLONG)THREADPOOL_WORKER_TIMEOUT * -10000};
++            RtlEnterCriticalSection( &io->pool->cs );
++            timeout.QuadPart = io->pool->timeout;
++            RtlLeaveCriticalSection( &io->pool->cs );
+             if (RtlSleepConditionVariableCS( &ioqueue.update_event, &ioqueue.cs,
+                     &timeout) == STATUS_TIMEOUT && !ioqueue.objcount)
+                 break;
+@@ -1702,6 +1706,7 @@ static NTSTATUS tp_threadpool_alloc( struct threadpool **out )
+     pool->num_busy_workers        = 0;
+     pool->stack_info.StackReserve = nt->OptionalHeader.SizeOfStackReserve;
+     pool->stack_info.StackCommit  = nt->OptionalHeader.SizeOfStackCommit;
++    pool->timeout = (ULONGLONG)THREADPOOL_WORKER_TIMEOUT * -10000;
+ 
+     TRACE( "allocated threadpool %p\n", pool );
+ 
+@@ -2395,7 +2400,7 @@ static void CALLBACK threadpool_worker_proc( void *param )
+          * decreased without violating the min_workers limit. An exception is when
+          * min_workers == 0, then objcount is used to detect if the last thread
+          * can be terminated. */
+-        timeout.QuadPart = (ULONGLONG)THREADPOOL_WORKER_TIMEOUT * -10000;
++        timeout.QuadPart = pool->timeout;
+         if (RtlSleepConditionVariableCS( &pool->update_event, &pool->cs, &timeout ) == STATUS_TIMEOUT &&
+             !threadpool_get_next_item( pool ) && (pool->num_workers > max( pool->min_workers, 1 ) ||
+             (!pool->min_workers && !pool->objcount)))
+@@ -2990,6 +2995,20 @@ BOOL WINAPI TpSetPoolMinThreads( TP_POOL *pool, DWORD minimum )
+     return !status;
+ }
+ 
++/***********************************************************************
++ *           TpSetPoolWorkerThreadIdleTimeout    (NTDLL.@)
++ */
++VOID WINAPI TpSetPoolWorkerThreadIdleTimeout( TP_POOL *pool, LONGLONG timeout )
++{
++    struct threadpool *this = impl_from_TP_POOL( pool );
++
++    TRACE( "%p %I64d\n", pool, timeout );
++
++    RtlEnterCriticalSection( &this->cs );
++    this->timeout = min( timeout, -10000000 );
++    RtlLeaveCriticalSection( &this->cs );
++}
++
+ /***********************************************************************
+  *           TpSetTimer    (NTDLL.@)
+  */
+diff --git a/include/winternl.h b/include/winternl.h
+index 80c295f..a83b7bf 100644
+--- a/include/winternl.h
++++ b/include/winternl.h
+@@ -5285,6 +5285,7 @@ NTSYSAPI void      WINAPI TpReleaseWait(TP_WAIT *);
+ NTSYSAPI void      WINAPI TpReleaseWork(TP_WORK *);
+ NTSYSAPI void      WINAPI TpSetPoolMaxThreads(TP_POOL *,DWORD);
+ NTSYSAPI BOOL      WINAPI TpSetPoolMinThreads(TP_POOL *,DWORD);
++NTSYSAPI void      WINAPI TpSetPoolWorkerThreadIdleTimeout(TP_POOL *pool, LONGLONG timeout);
+ NTSYSAPI NTSTATUS  WINAPI TpSetPoolStackInformation(TP_POOL *, TP_POOL_STACK_INFORMATION *stack_info);
+ NTSYSAPI void      WINAPI TpSetTimer(TP_TIMER *, LARGE_INTEGER *,LONG,LONG);
+ NTSYSAPI void      WINAPI TpSetWait(TP_WAIT *,HANDLE,LARGE_INTEGER *);

@@ -11,12 +11,26 @@ WINESERVER_BIN="$WINE_DIR/bin/wineserver"
 WINE_PREFIX="${WINEPREFIX:-$SIKARUGIR_APP/Contents/SharedSupport/prefix}"
 SIKARUGIR_FW="$SIKARUGIR_APP/Contents/Frameworks"
 
+CX26_OPT_DIR="${CX26_OPT_DIR:-$WIN_STACK/wine-cx26-opt}"
+if [[ "${RTX5070_CX26_OPT:-auto}" != "0" && -x "$CX26_OPT_DIR/bin/wineserver" && -x "$CX26_OPT_DIR/bin/wine" && ( "${RTX5070_CX26_OPT:-auto}" == "1" || -d "$WINE_DIR/lib/wine/x86_64-unix" ) ]]; then
+    if [[ -d "$WINE_DIR/share/wine" ]]; then
+        ln -sfn "$WINE_DIR/share/wine" "$CX26_OPT_DIR/share/wine" 2>/dev/null || true
+    fi
+    for _arch_dir in x86_64-windows i386-windows; do
+        if [[ -f "$WINE_DIR/lib/wine/$_arch_dir/apisetschema.dll" ]]; then
+            ln -sfn "$WINE_DIR/lib/wine/$_arch_dir/apisetschema.dll" "$CX26_OPT_DIR/lib/wine/$_arch_dir/apisetschema.dll" 2>/dev/null || true
+        fi
+    done
+    WINE_BIN="$CX26_OPT_DIR/bin/wine"
+    WINESERVER_BIN="$CX26_OPT_DIR/bin/wineserver"
+    export WINESERVER="$WINESERVER_BIN"
+fi
+
 STEAM_EXE="$WINE_PREFIX/drive_c/Program Files (x86)/Steam/steam.exe"
 
 export SikarugirAppWine11=1
 export WINEPREFIX="$WINE_PREFIX"
 export WINEARCH=win64
-export WINEESYNC=1
 export WINEMSYNC=1
 export WINEDEBUG="${WINEDEBUG:--all,err+vulkan,err+d3d}"
 STEAM_GPU_FLAGS=()

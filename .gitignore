@@ -12,6 +12,7 @@
 /dxvk-nvapi/
 /vkquake-win64/
 /d3d12-vm-dlls/
+/wine-cx26-opt/
 *.tar.gz
 *.tar.xz
 *.tar.zst

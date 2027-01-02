@@ -240,6 +240,8 @@ struct d3d12_w_ring_barrier {
 #define D3D12_UOP_METAL_DESTROY       9U
 #define D3D12_UOP_FREE_BUF            10U
 #define D3D12_UOP_GET_LAST_LAYER      11U
+#define D3D12_UOP_STITCH_GRAM         12U
+#define D3D12_UOP_UNSTITCH_GRAM       13U
 
 /* Unix-callout argument structs (shared PE x86_64 <-> macOS x86_64) */
 struct d3d12_uop_init_args {
@@ -488,9 +490,37 @@ struct d3d12_w_res_map_req {
    uint64_t read_end;
 };
 
+#define D3D12_GRAM_STITCHED_SENTINEL  (UINT64_MAX - 1ULL)
+
+struct d3d12_gram_page_extent {
+   uint32_t gram_page; /* 4 KiB page index into g_ram (gram_off >> 12) */
+   uint32_t num_pages; /* contiguous 4 KiB pages */
+};
+
+struct d3d12_uop_stitch_gram_args {
+   uint64_t extents_ptr;      /* in: const struct d3d12_gram_page_extent * */
+   uint32_t num_extents;      /* in */
+   uint32_t page_sub_off;     /* in: byte offset within first 4 KiB page */
+   uint64_t out_base_ptr;     /* out: mmap base to munmap on release */
+   uint64_t out_total_bytes;  /* out: total mmap length */
+   uint64_t out_data_ptr;     /* out: out_base_ptr + page_sub_off */
+   int32_t  status;           /* out: 0 on success */
+   uint32_t _pad;
+};
+
+struct d3d12_uop_unstitch_gram_args {
+   uint64_t base_ptr;
+   uint64_t total_bytes;
+};
+
 struct d3d12_w_res_map_resp {
-   uint64_t gram_off;
+   uint64_t gram_off;  /* < g_ram_size for contiguous CMA, or D3D12_GRAM_STITCHED_SENTINEL */
    uint64_t size;
+   /* When gram_off == D3D12_GRAM_STITCHED_SENTINEL, followed by:
+    *   uint32_t page_sub_off;
+    *   uint32_t num_extents;
+    *   struct d3d12_gram_page_extent extents[num_extents];
+    */
 };
 
 struct d3d12_w_create_rtv_req {

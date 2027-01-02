@@ -80,8 +80,8 @@ class LauncherTest(unittest.TestCase):
             HOME=tmp.name,
             DLL_ROOT=str(self.root / "dlls"),
             EXPECTED_RENDERER="d3d8,d3d9,d3d10core,d3d11,d3d12,d3d12core,dxgi,nvapi64,nvofapi64=n",
-            WINE_ROOT=str(wine),
             SIKARUGIR_APP=str(self.root / "Fixture.app"),
+            RTX5070_CX26_OPT="0",
             THUNK_ICD=str(self.root / "thunk-icd.json"),
             NV_VM_BIN=str(self.root / "fake-nv-vm"),
             NV_VM_KERNEL=str(self.root / "kernel"),
@@ -96,7 +96,7 @@ class LauncherTest(unittest.TestCase):
         self.order = self.root / "order"
         self.order.touch()
 
-    def launch(self, *args, cmd="wine-rtx5070", **kwargs):
+    def launch(self, *args, cmd="sikarugir-rtx5070", **kwargs):
         p = subprocess.Popen(["bash", str(ROOT / cmd), *args], cwd=self.root,
                              env={**self.env, **kwargs})
         self.addCleanup(self.stop, p)
@@ -238,6 +238,35 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(guest.wait(8), 0)
         self.assertEqual(owner.wait(8), 0)
         self.assertEqual(self.order.read_text().splitlines()[1:], ["a", "b", "-w", "-w", "exit"])
+
+    def test_cx26_opt_overlay_selection(self):
+        cx = self.root / "cx26-opt"
+        (cx / "bin").mkdir(parents=True)
+        (self.root / "Fixture.app/Contents/SharedSupport/wine/lib/wine/x86_64-unix").mkdir(parents=True)
+        cx_wine = """#!/usr/bin/env bash
+set -eu
+[[ "$WINEMSYNC" == "1" && "$WINEMSYNC_QLIMIT" == "1024" ]] || exit 82
+[[ -z "${WINEESYNC:-}" ]] || exit 83
+[[ "$WINESERVER" == "$EXPECTED_CX_WS" ]] || exit 84
+echo "cx26:$*" >> order
+"""
+        cx_ws = """#!/usr/bin/env bash
+echo "cxws:$1" >> order
+"""
+        for path, body in [(cx / "bin/wine", cx_wine), (cx / "bin/wineserver", cx_ws)]:
+            path.write_text(body)
+            path.chmod(0o700)
+        self.assertEqual(
+            self.launch(
+                "Game.exe",
+                RTX5070_CX26_OPT="auto",
+                CX26_OPT_DIR=str(cx),
+                EXPECTED_CX_WS=str(cx / "bin/wineserver"),
+            ).wait(8),
+            0,
+        )
+        lines = self.order.read_text().splitlines()
+        self.assertEqual(lines[1:], ["cx26:Game.exe", "cxws:-w", "exit"])
 
 
 if __name__ == "__main__":

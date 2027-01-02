@@ -1,0 +1,30 @@
+From 8df18268539a6ff3ef8bd17f4e0e88766342b3e9 Mon Sep 17 00:00:00 2001
+From: millia ampora <198710911+dappermint@users.noreply.github.com>
+Date: Fri, 21 Aug 2026 18:13:29 +0400
+Subject: [PATCH] server: unregister the tids we already added when msync finds
+ an object signalled
+
+the early out in the message pump guards the cleanup with i > 1, so the
+i == 1 case walks away leaving object 0 still holding this tid. the pump wakes
+the client, which moves on, and the node survives until that object is next
+signalled, when that signal wakes a thread no longer waiting on it.
+---
+ server/msync.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/server/msync.c b/server/msync.c
+index eecf9b37ac..99b5aa3835 100644
+--- a/server/msync.c
++++ b/server/msync.c
+@@ -508,7 +508,7 @@ static void *mach_message_pump( void *args )
+             val = __atomic_load_n( &obj->low, __ATOMIC_SEQ_CST );
+             if ((is_mutex && (val == 0 || val == ~0 || val == tid)) || (!is_mutex && val != 0))
+             {
+-                if (i > 1) unregister_wait( &receive_message, tid, i );
++                if (i > 0) unregister_wait( &receive_message, tid, i );
+                 wake_tid( tid );
+                 break;
+             }
+-- 
+2.51.0
+
