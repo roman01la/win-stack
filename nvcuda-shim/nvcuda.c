@@ -3,8 +3,8 @@
  *
  * Zero TCP, zero Winsock, zero auth cookie. Dispatches directly into the paired
  * macOS x86_64 Unix library (x86_64-unix/nvcuda.so) via Wine's Unix-call ABI
- * (__wine_unix_call_dispatcher), driving RTX 5070 through libnvgpu_compute.dylib
- * over nvgpu-brokerd's zero-copy shm + Unix domain socket.
+ * (__wine_unix_call_dispatcher), forwarding to universal macOS libcuda.dylib
+ * backed by real NVIDIA libcuda.so.1 + PTX JIT inside nv-vm.
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -282,10 +282,10 @@ CUresult WINAPI cuDriverGetVersion(int *driverVersion) {
     EnterCriticalSection(&g_lock);
     if (!g_inited) {
         LeaveCriticalSection(&g_lock);
-        *driverVersion = 12080;
+        *driverVersion = 13020;
         return CUDA_SUCCESS;
     }
-    *driverVersion = (int)(g_info.driver_version ? g_info.driver_version : 12080U);
+    *driverVersion = (int)(g_info.driver_version ? g_info.driver_version : 13020U);
     LeaveCriticalSection(&g_lock);
     return CUDA_SUCCESS;
 }
@@ -363,45 +363,14 @@ CUresult WINAPI cuDeviceGetAttribute(int *pi, int attrib, CUdevice dev) {
     if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
     EnterCriticalSection(&g_lock);
     CUresult st = ensure_inited_locked();
-    if (st != CUDA_SUCCESS) {
-        LeaveCriticalSection(&g_lock);
-        return st;
+    if (st == CUDA_SUCCESS) {
+        nvgpu_cuda_attr_args a = { .attrib = attrib, .handle = (uint64_t)(int64_t)dev };
+        (void)unix_call(NVGPU_CUDA_OP_DEV_ATTR, &a);
+        st = a.cu_result;
+        if (st == CUDA_SUCCESS) *pi = a.value;
     }
-    int v = 0;
-    switch (attrib) {
-    case CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK:                v = 1024; break;
-    case CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X:                      v = 1024; break;
-    case CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Y:                      v = 1024; break;
-    case CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Z:                      v = 64; break;
-    case CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X:                       v = 0x7FFFFFFF; break;
-    case CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y:                       v = 65535; break;
-    case CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z:                       v = 65535; break;
-    case CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK:          v = 49152; break;
-    case CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN:    v = 99 * 1024; break;
-    case CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: v = 100 * 1024; break;
-    case CU_DEVICE_ATTRIBUTE_TOTAL_CONSTANT_MEMORY:                v = 65536; break;
-    case CU_DEVICE_ATTRIBUTE_WARP_SIZE:                            v = (int)(g_info.warp_size ? g_info.warp_size : 32); break;
-    case CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK:              v = 65536; break;
-    case CU_DEVICE_ATTRIBUTE_CLOCK_RATE:                           v = (int)g_info.clock_khz; break;
-    case CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE:                    v = (int)g_info.mem_clock_khz; break;
-    case CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH:              v = 192; break;
-    case CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE:                        v = (int)g_info.l2_cache_bytes; break;
-    case CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT:                 v = (int)g_info.mp_count; break;
-    case CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR:       v = (int)(g_info.max_warps_per_mp * 32U); break;
-    case CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR:             v = (int)g_info.cc_major; break;
-    case CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR:             v = (int)g_info.cc_minor; break;
-    case CU_DEVICE_ATTRIBUTE_CONCURRENT_KERNELS:                   v = 1; break;
-    case CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY:                  v = 1; break;
-    case CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT:                   v = 1; break;
-    case CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING:                   v = 0; break;
-    case CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED:  v = 0; break;
-    case CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY:                       v = 0; break;
-    case CU_DEVICE_ATTRIBUTE_INTEGRATED:                           v = 0; break;
-    default: LeaveCriticalSection(&g_lock); return CUDA_ERROR_INVALID_VALUE;
-    }
-    *pi = v;
     LeaveCriticalSection(&g_lock);
-    return CUDA_SUCCESS;
+    return st;
 }
 
 CUresult WINAPI cuDeviceGetUuid(unsigned char uuid[16], CUdevice dev) {
@@ -807,16 +776,21 @@ CUresult WINAPI cuMemsetD32_v2(CUdeviceptr dstDevice, unsigned int ui, size_t N)
 /* ---- Modules & Functions ---- */
 CUresult WINAPI cuModuleLoadData(CUmodule *module, const void *image) {
     if (!module || !image) return CUDA_ERROR_INVALID_VALUE;
-    const size_t limit = 64u << 20;
-    size_t sz = 0;
+    const size_t limit = 30u << 20;
     const uint8_t *p = (const uint8_t *)image;
     uint32_t magic = 0;
     memcpy(&magic, p, 4);
-    if (magic == 0x3153564EU) { /* "NVS1" RawSassHdr: code_size at offset 28, total header 96 bytes */
-        uint32_t code_sz = 0;
-        memcpy(&code_sz, p + 28, 4);
-        sz = 96 + (size_t)code_sz;
-    } else if (magic == 0xBA55ED50U) { /* FatbinHdr */
+    if (magic == 0x466243B1U) { /* __fatBinC_Wrapper_t */
+        const void *inner = NULL;
+        memcpy(&inner, p + 8, sizeof(inner));
+        if (!inner) return CUDA_ERROR_INVALID_IMAGE;
+        image = inner;
+        p = (const uint8_t *)inner;
+        memcpy(&magic, p, 4);
+    }
+
+    size_t sz = 0;
+    if (magic == 0xBA55ED50U) { /* FatbinHdr */
         uint16_t hdr_sz = 0;
         uint64_t body_sz = 0;
         memcpy(&hdr_sz, p + 6, 2);
@@ -844,7 +818,10 @@ CUresult WINAPI cuModuleLoadData(CUmodule *module, const void *image) {
                 sz = (size_t)(sh_off + sh_sz);
         }
     } else {
-        return CUDA_ERROR_INVALID_IMAGE;
+        /* NUL-terminated PTX text (real NVIDIA libnvidia-ptxjitcompiler inside nv-vm) */
+        size_t slen = strnlen((const char *)p, limit);
+        if (slen == 0 || slen >= limit) return CUDA_ERROR_INVALID_IMAGE;
+        sz = slen + 1;
     }
 
     if (!sz || sz > limit) return CUDA_ERROR_INVALID_IMAGE;
@@ -865,8 +842,7 @@ CUresult WINAPI cuModuleLoadData(CUmodule *module, const void *image) {
 
 CUresult WINAPI cuModuleLoadDataEx(CUmodule *module, const void *image,
                                    unsigned int numOptions, void *options, void **optionValues) {
-    (void)options; (void)optionValues;
-    if (numOptions) return CUDA_ERROR_NOT_SUPPORTED;
+    (void)numOptions; (void)options; (void)optionValues;
     return cuModuleLoadData(module, image);
 }
 
@@ -946,25 +922,34 @@ CUresult WINAPI cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char
 }
 
 CUresult WINAPI cuFuncGetAttribute(int *pi, int attrib, CUfunction hfunc) {
-    if (!pi) return CUDA_ERROR_INVALID_VALUE;
+    if (!pi || !hfunc) return CUDA_ERROR_INVALID_VALUE;
     EnterCriticalSection(&g_lock);
-    const FuncCacheEntry *fe = lookup_func_locked((uint64_t)(uintptr_t)hfunc);
-    if (!fe) {
-        LeaveCriticalSection(&g_lock);
-        return CUDA_ERROR_NOT_FOUND;
-    }
-    switch (attrib) {
-    case CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK: *pi = 1024; break;
-    case CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES:     *pi = (int)fe->smem_size; break;
-    case CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES:      *pi = (int)fe->const_size; break;
-    case CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES:      *pi = (int)fe->slm_size; break;
-    case CU_FUNC_ATTRIBUTE_NUM_REGS:              *pi = (int)(fe->num_gprs ? fe->num_gprs : 32); break;
-    case CU_FUNC_ATTRIBUTE_PTX_VERSION:           *pi = 120; break;
-    case CU_FUNC_ATTRIBUTE_BINARY_VERSION:        *pi = 120; break;
-    default: LeaveCriticalSection(&g_lock); return CUDA_ERROR_INVALID_VALUE;
+    CUresult st = require_context_locked();
+    if (st == CUDA_SUCCESS) {
+        nvgpu_cuda_attr_args a = { .attrib = attrib, .handle = (uint64_t)(uintptr_t)hfunc };
+        (void)unix_call(NVGPU_CUDA_OP_FUNC_ATTR, &a);
+        st = a.cu_result;
+        if (st == CUDA_SUCCESS) {
+            *pi = a.value;
+        } else {
+            const FuncCacheEntry *fe = lookup_func_locked((uint64_t)(uintptr_t)hfunc);
+            if (fe) {
+                st = CUDA_SUCCESS;
+                switch (attrib) {
+                case CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK: *pi = 1024; break;
+                case CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES:     *pi = (int)fe->smem_size; break;
+                case CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES:      *pi = (int)fe->const_size; break;
+                case CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES:      *pi = (int)fe->slm_size; break;
+                case CU_FUNC_ATTRIBUTE_NUM_REGS:              *pi = (int)(fe->num_gprs ? fe->num_gprs : 32); break;
+                case CU_FUNC_ATTRIBUTE_PTX_VERSION:           *pi = 120; break;
+                case CU_FUNC_ATTRIBUTE_BINARY_VERSION:        *pi = 120; break;
+                default: st = CUDA_ERROR_INVALID_VALUE; break;
+                }
+            }
+        }
     }
     LeaveCriticalSection(&g_lock);
-    return CUDA_SUCCESS;
+    return st;
 }
 
 CUresult WINAPI cuLaunchKernel(CUfunction f,
@@ -1274,7 +1259,7 @@ CUresult WINAPI cuGetProcAddress(const char *symbol, void **pfn, int cudaVersion
     if (!symbol || !pfn) return CUDA_ERROR_INVALID_VALUE;
     *pfn = NULL;
     if (flags > 2 || cudaVersion <= 0) return CUDA_ERROR_INVALID_VALUE;
-    if (flags == 2 || cudaVersion < 3020 || cudaVersion > 12080) return CUDA_ERROR_NOT_SUPPORTED;
+    if (flags == 2 || cudaVersion < 3020 || cudaVersion > 13090) return CUDA_ERROR_NOT_SUPPORTED;
     for (size_t i = 0; g_procs[i].name != NULL; i++) {
         if (strcmp(symbol, g_procs[i].name) == 0) {
             *pfn = g_procs[i].fn;

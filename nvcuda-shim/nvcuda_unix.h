@@ -1,9 +1,10 @@
 /*
  * nvcuda_unix.h — Shared Wine PE <-> macOS Unix-callout ABI for nvcuda.dll / nvcuda.so
  *
- * Zero TCP, zero Winsock, zero auth cookie: nvcuda.dll calls directly into
- * nvcuda.so via Wine's __wine_unix_call_dispatcher, which drives RTX 5070
- * through libnvgpu_compute.dylib over nvgpu-brokerd's zero-copy shm + Unix socket.
+ * Thin Wine Unix-call proxy: nvcuda.dll dispatches via Wine's
+ * __wine_unix_call_dispatcher into nvcuda.so, which forwards directly to
+ * universal macOS libcuda.dylib (x86_64 slice) backed by real NVIDIA
+ * libcuda.so.1 + libnvidia-ptxjitcompiler.so inside nv-vm.
  */
 
 #ifndef NVCUDA_UNIX_H
@@ -40,15 +41,18 @@ enum nvgpu_cuda_unix_op {
     NVGPU_CUDA_OP_HOST              = 25,
     NVGPU_CUDA_OP_STREAM_QUERY      = 26,
     NVGPU_CUDA_OP_EVENT_QUERY       = 27,
-    NVGPU_CUDA_OP_COUNT             = 28,
+    NVGPU_CUDA_OP_DEV_ATTR          = 28,
+    NVGPU_CUDA_OP_FUNC_ATTR         = 29,
+    NVGPU_CUDA_OP_COUNT             = 30,
 };
 
 /* During INIT the PE sets driver_version to the ABI magic and Unix echoes
- * it via abi_ack. Older Unix builds cannot dispatch the CONTEXT operation. */
-#define NVGPU_CUDA_ABI 0x4e564303u
+ * it via abi_ack so mismatched PE/Unix binaries fail cleanly. */
+#define NVGPU_CUDA_ABI 0x4e564304u
+
 enum cuda_context_action { CUDA_SELECT, CUDA_CREATE, CUDA_DESTROY };
 typedef struct nvgpu_cuda_context_args {
-    int32_t cu_result;
+    int32_t  cu_result;
     uint32_t action;
     uint64_t id;
 } nvgpu_cuda_context_args;
@@ -68,13 +72,21 @@ typedef struct nvgpu_cuda_init_args {
     uint64_t total_vram;
     uint64_t free_vram;
     uint32_t abi_ack;
-    uint8_t uuid[16];
+    uint8_t  uuid[16];
 } nvgpu_cuda_init_args;
 
 typedef struct nvgpu_cuda_result_args {
     int32_t  cu_result;
     uint32_t pad;
 } nvgpu_cuda_result_args;
+
+typedef struct nvgpu_cuda_attr_args {
+    int32_t  cu_result;
+    int32_t  attrib;
+    uint64_t handle; /* CUdevice (as uint64) or CUfunction */
+    int32_t  value;
+    uint32_t pad;
+} nvgpu_cuda_attr_args;
 
 typedef struct nvgpu_cuda_mem_alloc_args {
     int32_t  cu_result;
@@ -99,7 +111,7 @@ typedef struct nvgpu_cuda_mem_info_args {
 
 enum cuda_host_action { HOST_ALLOC, HOST_FREE, HOST_GET_PTR, HOST_GET_FLAGS };
 typedef struct nvgpu_cuda_host_args {
-    int32_t cu_result;
+    int32_t  cu_result;
     uint32_t action;
     uint64_t size, host, device;
     uint32_t flags, pad;

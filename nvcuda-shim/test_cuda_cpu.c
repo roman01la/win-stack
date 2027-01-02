@@ -1,201 +1,219 @@
-/* Host-only ABI and lifecycle tests. No CUDA connection or Wine required. */
+/* Host-only ABI and forwarding tests for thin nvcuda_unix.c (no GPU/Wine required). */
 #include <assert.h>
-#include "nvgpu_vk.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 
-static unsigned calls;
-static int fail_sync;
-static uint64_t completed;
-static int mock_sync(NVGPUContext *ctx, NVGPUVkChannel *chan, uint32_t timeout) {
-    (void)ctx; (void)chan;
-    assert(timeout == 10000);
-    ++calls;
-    return fail_sync && calls == 1;
-}
-static uint64_t mock_get(NVGPUContext *ctx, uint32_t id) {
-    (void)ctx; (void)id;
-    return completed;
-}
-static unsigned submissions, expected_bytes = 44;
-static int mock_submit(NVGPUContext *ctx, NVGPUVkChannel *chan, const NVGPUVkSemOp *waits,
-                       uint32_t nw, const NVGPUGpfifoEntry *exec, uint32_t ne,
-                       const NVGPUVkSemOp *signals, uint32_t ns) {
-    (void)ctx; (void)chan;
-    assert(!waits && !nw && ne == 1 && ns == 1);
-    assert(exec->size_bytes == expected_bytes && signals->value == submissions + 1);
-    ++submissions;
-    return 0;
-}
-#define nvgpu_vk_chan_submit mock_submit
-#define nvgpu_vk_chan_sync mock_sync
-#define nvgpu_vk_sem_get mock_get
 #include "nvcuda_unix.c"
 
-static void test_parameters(void) {
-    const uint8_t info[] = {
-        4,10,8,0, 0,0,0,0, 32,0,24,0,
-        4,23,12,0, 0,0,0,0, 2,0,16,0, 0,0,8,0,
-        4,23,12,0, 0,0,0,0, 1,0,8,0, 0,0,32,0,
-        4,23,12,0, 0,0,0,0, 0,0,0,0, 0,0,16,0
-    };
-    CudaFunc f = {0};
-    assert(parse_nvinfo(&f, info, sizeof(info)) == CU_SUCCESS);
-    assert(f.params_offset == 32 && f.params_size == 24 && f.param_count == 3);
-    uint32_t first = 0xabcd3401;
-    uint64_t second = 0x9876543210abcdefULL;
-    uint16_t third = 0x3456;
-    const void *args[] = { &first, &second, &third };
-    nvgpu_cuda_launch_args a = { .params_ptr = (uintptr_t)args, .pointer_array = 1 };
-    uint8_t result[24] = {0}, expected[24] = {0};
-    memcpy(expected, &first, 4);
-    memcpy(expected + 8, &second, 8);
-    memcpy(expected + 16, &third, 2);
-    assert(pack_params(&f, &a, result) == CU_SUCCESS);
-    assert(!memcmp(result, expected, sizeof(result)));
-    args[2] = NULL;
-    assert(pack_params(&f, &a, result) == CU_ERROR_INVALID_VALUE);
-    a.pointer_array = 0;
-    a.params_ptr = (uintptr_t)expected;
-    a.params_size = 23;
-    assert(pack_params(&f, &a, result) == CU_ERROR_INVALID_VALUE);
-    a.params_size = 24;
-    assert(pack_params(&f, &a, result) == CU_SUCCESS);
-    assert(parse_nvinfo(&f, info, sizeof(info)) == CU_ERROR_INVALID_IMAGE);
-    free(f.params);
-    f = (CudaFunc){0};
-    assert(parse_nvinfo(&f, info, sizeof(info)-1) == CU_ERROR_INVALID_IMAGE);
-    free(f.params);
-    f = (CudaFunc){0};
-    assert(parse_nvinfo(&f, info, 28) == CU_ERROR_INVALID_IMAGE);
-    free(f.params);
-}
+static CUcontext g_mock_cur_ctx = NULL;
+static int g_mock_next_ctx = 1;
+static int g_mock_launches = 0;
+static int g_mock_last_ptr_array = -1;
+static size_t g_mock_last_extra_sz = 0;
+static uint8_t g_mock_host_buf[256];
+static uint32_t g_mock_host_flags = 0;
 
-static void test_contexts(void) {
-    nvgpu_cuda_context_args a = {.action = CUDA_CREATE}, b = a;
-    op_context(&a);
-    assert(a.cu_result == CU_ERROR_NOT_INITIALIZED);
-    g_root.inited = true;
-    op_context(&a);
-    op_context(&b);
-    assert(!a.cu_result && !b.cu_result && a.id && b.id && a.id != b.id);
-    a.action = b.action = CUDA_SELECT;
-    op_context(&a);
-    assert(active->id == a.id);
-    CudaAlloc allocation = {.gpu_va = 0x10000, .size = 16};
-    active->allocs = &allocation;
-    active->alloc_cnt = 1;
-    assert(owns_range(0x10008, 8) && !owns_range(0x10009, 8));
-    assert(!owns_range(UINT64_MAX, 8) && !owns_range(0x10000, UINT64_MAX));
-    op_context(&b);
-    assert(active->id == b.id && !owns_range(0x10008, 8));
-    op_context(&a);
-    active->allocs = NULL;
-    active->alloc_cnt = 0;
-    CudaStream streams[2] = {{0}, {.id = 12}};
-    active->streams = streams;
-    active->stream_cnt = 2;
-    nvgpu_cuda_result_args sync = {0};
-    fail_sync = 1;
-    op_ctx_sync(&sync);
-    assert(calls == 2 && sync.cu_result == CU_ERROR_LAUNCH_FAILED);
-    op_context(&a);
-    assert(a.cu_result == CU_ERROR_LAUNCH_FAILED);
-    calls = 0;
-    a.action = CUDA_DESTROY;
-    op_context(&a);
-    assert(calls == 2 && a.cu_result == CU_ERROR_LAUNCH_FAILED && active->id == a.id);
-    active->stream_cnt = 0;
-    active->streams = NULL;
-    op_context(&a);
-    assert(!a.cu_result);
-    a.action = CUDA_SELECT;
-    op_context(&a);
-    assert(a.cu_result == CU_ERROR_INVALID_CONTEXT);
-    b.action = CUDA_DESTROY;
-    op_context(&b);
-    assert(!b.cu_result && !g_root.next && active == &g_root);
-    g_root.inited = false;
+static CUresult m_init(unsigned int fl) { return fl ? CU_ERROR_INVALID_VALUE : CU_SUCCESS; }
+static CUresult m_drv_ver(int *v) { *v = 13020; return CU_SUCCESS; }
+static CUresult m_dev_cnt(int *c) { *c = 1; return CU_SUCCESS; }
+static CUresult m_dev_get(CUdevice *d, int o) { *d = o; return o == 0 ? CU_SUCCESS : 101; }
+static CUresult m_dev_name(char *s, int n, CUdevice d) { (void)d; snprintf(s, (size_t)n, "Mock RTX 5070"); return CU_SUCCESS; }
+static CUresult m_dev_uuid(CUuuid *u, CUdevice d) { (void)d; for (int i = 0; i < 16; i++) u->bytes[i] = (uint8_t)(0xA0 + i); return CU_SUCCESS; }
+static CUresult m_dev_mem(size_t *b, CUdevice d) { (void)d; *b = 12ULL << 30; return CU_SUCCESS; }
+static CUresult m_dev_attr(int *pi, int a, CUdevice d) {
+    (void)d;
+    if (a == 16) *pi = 48;
+    else if (a == 10) *pi = 32;
+    else if (a == 39) *pi = 1536;
+    else if (a == 102) *pi = 1;
+    else *pi = a * 10;
+    return CU_SUCCESS;
 }
-
-static void test_events(void) {
-    uint64_t stamp0[2] = {1, 2000000}, stamp1[2] = {1, 4500000};
-    CudaEvent ev[2] = {
-        {.id = 1, .recorded = true, .timing = true, .timestamp.cpu_ptr = stamp0, .target_val = 1},
-        {.id = 2, .recorded = true, .timing = true, .timestamp.cpu_ptr = stamp1, .target_val = 1}
-    };
-    g_root.events = ev;
-    g_root.event_cnt = 2;
-    nvgpu_cuda_stream_event_args a = {.event_id = 1, .event2_id = 2};
-    op_event_elapsed(&a);
-    assert(a.cu_result == CU_ERROR_NOT_READY);
-    completed = 1;
-    op_event_elapsed(&a);
-    assert(!a.cu_result && a.elapsed_ms == 2.5f);
-    ev[1].timing = false;
-    op_event_elapsed(&a);
-    assert(a.cu_result == CU_ERROR_INVALID_VALUE);
-    g_root.events = NULL;
-    g_root.event_cnt = 0;
+static CUresult m_dev_cc(int *maj, int *min, CUdevice d) { (void)d; *maj = 12; *min = 0; return CU_SUCCESS; }
+static CUresult m_ctx_create(CUcontext *p, unsigned int fl, CUdevice d) {
+    (void)fl; (void)d;
+    *p = (CUcontext)(uintptr_t)(0x1000 + g_mock_next_ctx++);
+    g_mock_cur_ctx = *p;
+    return CU_SUCCESS;
 }
-
-static void test_pinned(void) {
-    static uint32_t ring[CUDA_QMD_SLOTS * (CUDA_QMD_STRIDE + CUDA_CBUF0_STRIDE + CUDA_PB_STRIDE) / 4];
-    uint8_t host[64];
-    HostAlloc h = {.cpu = host, .va = 0x30000, .size = sizeof(host), .flags = 2};
-    CudaStream s = {.ring_cpu = (uint8_t *)ring};
-    CudaAlloc dev = {.gpu_va = 0x50000, .size = 32};
-    g_root = (CudaState){.inited = true, .hosts = &h, .streams = &s, .stream_cnt = 1,
-                         .allocs = &dev, .alloc_cnt = 1};
-    fail_sync = calls = completed = 0;
-    nvgpu_cuda_host_args ptr = {.action = HOST_GET_PTR, .host = (uintptr_t)(host + 12)};
-    op_host(&ptr);
-    assert(!ptr.cu_result && ptr.device == 0x3000c && owns_range(ptr.device, 52));
-    nvgpu_cuda_memcpy_args a = {.src = ptr.host, .dst = dev.gpu_va, .size = 32, .async = 1};
-    op_memcpy_h2d(&a);
-    assert(!a.cu_result && submissions == 1 && !calls);
-    uint32_t *pb = ring + CUDA_QMD_SLOTS * (CUDA_QMD_STRIDE + CUDA_CBUF0_STRIDE) / 4;
-    assert(pb[2] == ptr.device && pb[4] == dev.gpu_va && pb[7] == 32);
-    nvgpu_cuda_stream_event_args q = {0};
-    op_stream_query(&q);
-    assert(q.cu_result == CU_ERROR_NOT_READY);
-    completed = 1;
-    op_stream_query(&q);
-    assert(!q.cu_result);
-    a.src = dev.gpu_va;
-    a.dst = ptr.host;
-    op_memcpy_d2h(&a);
-    assert(!a.cu_result && submissions == 2 && !calls);
-    pb += CUDA_PB_STRIDE / 4;
-    assert(pb[2] == dev.gpu_va && pb[4] == ptr.device && pb[7] == 32);
-    a.async = 0;
-    op_memcpy_d2h(&a);
-    assert(!a.cu_result && submissions == 3 && calls == 1);
-    a.dst += 21;
-    op_memcpy_d2h(&a);
-    assert(a.cu_result == CU_ERROR_INVALID_VALUE && submissions == 3);
-    expected_bytes = 52;
-    dev.size = 0x40000;
-    nvgpu_cuda_memset_args fill = {.dst = dev.gpu_va, .count = 65536, .value = 0xfedcba98};
-    op_memset_d32(&fill);
-    assert(!fill.cu_result && submissions == 4 && calls == 1);
-    pb += 2 * CUDA_PB_STRIDE / 4;
-    assert(pb[1] == fill.value && pb[3] == 0x34444 && pb[6] == dev.gpu_va);
-    assert(pb[9] == 32768 && pb[10] == 2 && (pb[12] & 0x600u) == 0x600u);
-    fill.count = 32771;
-    fill.dst++;
-    op_memset_d32(&fill);
-    assert(fill.cu_result == CU_ERROR_INVALID_VALUE && submissions == 4);
-    op_memset_d8(&fill);
-    assert(!fill.cu_result && submissions == 6 && calls == 1);
-    pb += 2 * CUDA_PB_STRIDE / 4;
-    assert(pb[3] == 0x4444 && pb[6] == fill.dst + 32768 && pb[9] == 3 &&
-           pb[10] == 1 && (pb[12] & 0x600u) == 0x400u);
-    g_root = (CudaState){0};
+static CUresult m_ctx_destroy(CUcontext c) {
+    if (g_mock_cur_ctx == c) g_mock_cur_ctx = NULL;
+    return c ? CU_SUCCESS : CU_ERROR_INVALID_CONTEXT;
 }
+static CUresult m_ctx_set(CUcontext c) { g_mock_cur_ctx = c; return CU_SUCCESS; }
+static CUresult m_ctx_pop(CUcontext *p) { if (p) *p = g_mock_cur_ctx; g_mock_cur_ctx = NULL; return CU_SUCCESS; }
+static CUresult m_ctx_sync(void) { return g_mock_cur_ctx ? CU_SUCCESS : CU_ERROR_INVALID_CONTEXT; }
+static CUresult m_mem_alloc(CUdeviceptr *d, size_t sz) { *d = 0x70000000ULL + sz; return CU_SUCCESS; }
+static CUresult m_mem_free(CUdeviceptr d) { return d ? CU_SUCCESS : CU_ERROR_INVALID_VALUE; }
+static CUresult m_mem_info(size_t *f, size_t *t) { *f = 10ULL << 30; *t = 12ULL << 30; return CU_SUCCESS; }
+static CUresult m_host_alloc(void **p, size_t sz, unsigned int fl) {
+    if (sz > sizeof(g_mock_host_buf)) return 2;
+    g_mock_host_flags = fl;
+    *p = g_mock_host_buf;
+    return CU_SUCCESS;
+}
+static CUresult m_host_free(void *p) { return p == g_mock_host_buf ? CU_SUCCESS : CU_ERROR_INVALID_VALUE; }
+static CUresult m_host_devptr(CUdeviceptr *dp, void *p, unsigned int fl) {
+    (void)fl;
+    if (p < (void *)g_mock_host_buf || p >= (void *)(g_mock_host_buf + sizeof(g_mock_host_buf)))
+        return CU_ERROR_INVALID_VALUE;
+    *dp = 0x90000000ULL + (uint64_t)((uint8_t *)p - g_mock_host_buf);
+    return CU_SUCCESS;
+}
+static CUresult m_host_flags(unsigned int *fl, void *p) { (void)p; *fl = g_mock_host_flags; return CU_SUCCESS; }
+static CUresult m_h2d(CUdeviceptr d, const void *s, size_t n) { (void)d; (void)s; (void)n; return CU_SUCCESS; }
+static CUresult m_h2da(CUdeviceptr d, const void *s, size_t n, CUstream st) { (void)d; (void)s; (void)n; (void)st; return CU_SUCCESS; }
+static CUresult m_d2h(void *d, CUdeviceptr s, size_t n) { (void)d; (void)s; (void)n; return CU_SUCCESS; }
+static CUresult m_d2ha(void *d, CUdeviceptr s, size_t n, CUstream st) { (void)d; (void)s; (void)n; (void)st; return CU_SUCCESS; }
+static CUresult m_d2d(CUdeviceptr d, CUdeviceptr s, size_t n) { (void)d; (void)s; (void)n; return CU_SUCCESS; }
+static CUresult m_d2da(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st) { (void)d; (void)s; (void)n; (void)st; return CU_SUCCESS; }
+static CUresult m_m8(CUdeviceptr d, unsigned char v, size_t n) { (void)d; (void)v; (void)n; return CU_SUCCESS; }
+static CUresult m_m8a(CUdeviceptr d, unsigned char v, size_t n, CUstream st) { (void)d; (void)v; (void)n; (void)st; return CU_SUCCESS; }
+static CUresult m_m32(CUdeviceptr d, unsigned int v, size_t n) { (void)d; (void)v; (void)n; return CU_SUCCESS; }
+static CUresult m_m32a(CUdeviceptr d, unsigned int v, size_t n, CUstream st) { (void)d; (void)v; (void)n; (void)st; return CU_SUCCESS; }
+static CUresult m_mod_load(CUmodule *m, const void *img) { (void)img; *m = (CUmodule)(uintptr_t)0x2001; return CU_SUCCESS; }
+static CUresult m_mod_unload(CUmodule m) { return m == (CUmodule)(uintptr_t)0x2001 ? CU_SUCCESS : CU_ERROR_INVALID_VALUE; }
+static CUresult m_mod_fn(CUfunction *f, CUmodule m, const char *name) {
+    (void)m; (void)name;
+    *f = (CUfunction)(uintptr_t)0x3001;
+    return CU_SUCCESS;
+}
+static CUresult m_fn_attr(int *pi, int a, CUfunction f) {
+    (void)f;
+    *pi = (a == 4) ? 24 : (a == 6 ? 120 : 1024);
+    return CU_SUCCESS;
+}
+static CUresult m_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz,
+                         unsigned bx, unsigned by, unsigned bz, unsigned smem,
+                         CUstream s, void **kp, void **ex) {
+    (void)f; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; (void)smem; (void)s;
+    g_mock_launches++;
+    if (kp) {
+        g_mock_last_ptr_array = 1;
+        g_mock_last_extra_sz = 0;
+    } else if (ex) {
+        g_mock_last_ptr_array = 0;
+        g_mock_last_extra_sz = *(size_t *)ex[3];
+    } else {
+        g_mock_last_ptr_array = 0;
+        g_mock_last_extra_sz = 0;
+    }
+    return CU_SUCCESS;
+}
+static CUresult m_sc(CUstream *s, unsigned fl) { (void)fl; *s = (CUstream)(uintptr_t)0x4001; return CU_SUCCESS; }
+static CUresult m_sd(CUstream s) { (void)s; return CU_SUCCESS; }
+static CUresult m_ss(CUstream s) { (void)s; return CU_SUCCESS; }
+static CUresult m_sq(CUstream s) { (void)s; return CU_SUCCESS; }
+static CUresult m_swe(CUstream s, CUevent e, unsigned fl) { (void)s; (void)e; (void)fl; return CU_SUCCESS; }
+static CUresult m_ec(CUevent *e, unsigned fl) { (void)fl; *e = (CUevent)(uintptr_t)0x5001; return CU_SUCCESS; }
+static CUresult m_ed(CUevent e) { (void)e; return CU_SUCCESS; }
+static CUresult m_er(CUevent e, CUstream s) { (void)e; (void)s; return CU_SUCCESS; }
+static CUresult m_es(CUevent e) { (void)e; return CU_SUCCESS; }
+static CUresult m_eq(CUevent e) { (void)e; return CU_SUCCESS; }
+static CUresult m_ee(float *ms, CUevent e0, CUevent e1) { (void)e0; (void)e1; *ms = 1.25f; return CU_SUCCESS; }
 
 int main(void) {
-    test_parameters();
-    test_contexts();
-    test_events();
-    test_pinned();
-    puts("PASS CUDA host tests (packing, contexts, synchronization errors, GPU timestamp decoding, pinned DMA, CE fills)");
+    /* Inject mock libcuda vtable directly (zero GPU / dlopen required) */
+    g_cu = (CudaVtable){
+        .cuInit = m_init, .cuDriverGetVersion = m_drv_ver, .cuDeviceGetCount = m_dev_cnt,
+        .cuDeviceGet = m_dev_get, .cuDeviceGetName = m_dev_name, .cuDeviceGetUuid_v2 = m_dev_uuid,
+        .cuDeviceTotalMem_v2 = m_dev_mem, .cuDeviceGetAttribute = m_dev_attr,
+        .cuDeviceComputeCapability = m_dev_cc, .cuCtxCreate_v2 = m_ctx_create,
+        .cuCtxDestroy_v2 = m_ctx_destroy, .cuCtxSetCurrent = m_ctx_set,
+        .cuCtxPopCurrent_v2 = m_ctx_pop, .cuCtxSynchronize = m_ctx_sync,
+        .cuMemAlloc_v2 = m_mem_alloc, .cuMemFree_v2 = m_mem_free, .cuMemGetInfo_v2 = m_mem_info,
+        .cuMemHostAlloc = m_host_alloc, .cuMemFreeHost = m_host_free,
+        .cuMemHostGetDevicePointer_v2 = m_host_devptr, .cuMemHostGetFlags = m_host_flags,
+        .cuMemcpyHtoD_v2 = m_h2d, .cuMemcpyHtoDAsync_v2 = m_h2da,
+        .cuMemcpyDtoH_v2 = m_d2h, .cuMemcpyDtoHAsync_v2 = m_d2ha,
+        .cuMemcpyDtoD_v2 = m_d2d, .cuMemcpyDtoDAsync_v2 = m_d2da,
+        .cuMemsetD8_v2 = m_m8, .cuMemsetD8Async = m_m8a,
+        .cuMemsetD32_v2 = m_m32, .cuMemsetD32Async = m_m32a,
+        .cuModuleLoadData = m_mod_load, .cuModuleUnload = m_mod_unload,
+        .cuModuleGetFunction = m_mod_fn, .cuFuncGetAttribute = m_fn_attr,
+        .cuLaunchKernel = m_launch,
+        .cuStreamCreate = m_sc, .cuStreamDestroy_v2 = m_sd, .cuStreamSynchronize = m_ss,
+        .cuStreamQuery = m_sq, .cuStreamWaitEvent = m_swe,
+        .cuEventCreate = m_ec, .cuEventDestroy_v2 = m_ed, .cuEventRecord = m_er,
+        .cuEventSynchronize = m_es, .cuEventQuery = m_eq, .cuEventElapsedTime = m_ee,
+    };
+    g_loaded = true;
+
+    nvgpu_cuda_context_args c = { .action = CUDA_CREATE };
+    __wine_unix_call_funcs[NVGPU_CUDA_OP_CONTEXT](&c);
+    assert(c.cu_result == CU_ERROR_NOT_INITIALIZED);
+
+    nvgpu_cuda_init_args init = { .driver_version = NVGPU_CUDA_ABI };
+    __wine_unix_call_funcs[NVGPU_CUDA_OP_INIT](&init);
+    assert(init.cu_result == CU_SUCCESS && init.abi_ack == NVGPU_CUDA_ABI);
+    assert(init.driver_version == 13020 && init.cc_major == 12 && init.mp_count == 48);
+    assert(strcmp(init.device_name, "Mock RTX 5070") == 0);
+
+    nvgpu_cuda_attr_args da = { .attrib = 102, .handle = 0 };
+    __wine_unix_call_funcs[NVGPU_CUDA_OP_DEV_ATTR](&da);
+    assert(da.cu_result == CU_SUCCESS && da.value == 1);
+
+    __wine_unix_call_funcs[NVGPU_CUDA_OP_CONTEXT](&c);
+    assert(c.cu_result == CU_SUCCESS && c.id != 0 && g_mock_cur_ctx == NULL);
+    c.action = CUDA_SELECT;
+    __wine_unix_call_funcs[NVGPU_CUDA_OP_CONTEXT](&c);
+    assert(c.cu_result == CU_SUCCESS && g_mock_cur_ctx == (CUcontext)(uintptr_t)c.id);
+
+    nvgpu_cuda_host_args h = { .action = HOST_ALLOC, .size = 64, .flags = 2 };
+    __wine_unix_call_funcs[NVGPU_CUDA_OP_HOST](&h);
+    assert(h.cu_result == CU_SUCCESS && h.host == (uintptr_t)g_mock_host_buf);
+    h.action = HOST_GET_PTR;
+    h.host += 16;
+    __wine_unix_call_funcs[NVGPU_CUDA_OP_HOST](&h);
+    assert(h.cu_result == CU_SUCCESS && h.device == 0x90000010ULL);
+    h.action = HOST_FREE;
+    h.host = (uintptr_t)g_mock_host_buf;
+    __wine_unix_call_funcs[NVGPU_CUDA_OP_HOST](&h);
+    assert(h.cu_result == CU_SUCCESS);
+
+    nvgpu_cuda_module_load_args ml = { .image_ptr = (uintptr_t)".version 8.5", .image_size = 13 };
+    __wine_unix_call_funcs[NVGPU_CUDA_OP_MODULE_LOAD](&ml);
+    assert(ml.cu_result == CU_SUCCESS && ml.mod_id == 0x2001);
+
+    nvgpu_cuda_get_func_args gf = { .mod_id = ml.mod_id, .name = "k" };
+    __wine_unix_call_funcs[NVGPU_CUDA_OP_MODULE_GET_FUNC](&gf);
+    assert(gf.cu_result == CU_SUCCESS && gf.func_id == 0x3001 && gf.num_gprs == 24);
+
+    nvgpu_cuda_attr_args fa = { .attrib = 6, .handle = gf.func_id };
+    __wine_unix_call_funcs[NVGPU_CUDA_OP_FUNC_ATTR](&fa);
+    assert(fa.cu_result == CU_SUCCESS && fa.value == 120);
+
+    uint32_t x = 42;
+    void *kp[] = { &x };
+    nvgpu_cuda_launch_args la = {
+        .func_id = gf.func_id, .grid_x = 1, .grid_y = 1, .grid_z = 1,
+        .block_x = 32, .block_y = 1, .block_z = 1,
+        .params_ptr = (uintptr_t)kp, .pointer_array = 1,
+    };
+    __wine_unix_call_funcs[NVGPU_CUDA_OP_LAUNCH_KERNEL](&la);
+    assert(la.cu_result == CU_SUCCESS && g_mock_launches == 1 && g_mock_last_ptr_array == 1);
+
+    uint8_t packed[16] = {0};
+    la.pointer_array = 0;
+    la.params_ptr = (uintptr_t)packed;
+    la.params_size = 16;
+    __wine_unix_call_funcs[NVGPU_CUDA_OP_LAUNCH_KERNEL](&la);
+    assert(la.cu_result == CU_SUCCESS && g_mock_launches == 2 &&
+           g_mock_last_ptr_array == 0 && g_mock_last_extra_sz == 16);
+
+    nvgpu_cuda_stream_event_args ev = { .event_id = 1, .event2_id = 2 };
+    __wine_unix_call_funcs[NVGPU_CUDA_OP_EVENT_ELAPSED](&ev);
+    assert(ev.cu_result == CU_SUCCESS && ev.elapsed_ms == 1.25f);
+
+    c.action = CUDA_DESTROY;
+    __wine_unix_call_funcs[NVGPU_CUDA_OP_CONTEXT](&c);
+    assert(c.cu_result == CU_SUCCESS);
+
+    nvgpu_cuda_result_args sh = {0};
+    __wine_unix_call_funcs[NVGPU_CUDA_OP_SHUTDOWN](&sh);
+    assert(sh.cu_result == CU_SUCCESS && !g_inited);
+
+    puts("PASS thin nvcuda_unix.c ABI & libcuda.dylib forwarding tests");
+    return 0;
 }
